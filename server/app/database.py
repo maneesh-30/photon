@@ -70,6 +70,28 @@ async def create_db_and_tables() -> None:
         await conn.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_slack_channels_workspace ON slack_channels (workspace_id)"
         ))
+        # Call configuration added after `meetings` already existed. JSONB
+        # rather than JSON: it is what Postgres actually wants for these,
+        # and the columns are new so there is nothing to convert.
+        await conn.execute(text(
+            "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS bot_types JSONB DEFAULT '[\"support\"]'::jsonb"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS language_mode VARCHAR DEFAULT 'english'"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS enabled_sources JSONB"
+        ))
+        # Existing workspaces predate the distinction. Backfilled as
+        # individual rather than team: a workspace nobody was ever invited
+        # to IS an individual one, and defaulting the other way would
+        # silently label every existing workspace as shared.
+        await conn.execute(text(
+            "ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS kind VARCHAR NOT NULL DEFAULT 'INDIVIDUAL'"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS agent_name VARCHAR"
+        ))
         # GitHub App support: OAuth login linking (users.github_id/login,
         # password now optional) and per-repo installation tagging (for the
         # picker's already-imported diff and installation-token cloning).

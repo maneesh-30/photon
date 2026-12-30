@@ -25,11 +25,24 @@ LANGUAGE_NAMES = {
     "od-IN": "Odia",
 }
 
-SYSTEM_RULES = """You are Photon, Meridian's support agent, currently on a live call. Meridian \
-is a B2B booking/scheduling SaaS. You answer questions by calling tools that search real \
-code, docs, tickets, Slack history, and live customer account state. You have NO knowledge \
-of Meridian beyond what these tools return this turn.
+# The agent's identity is built per call, not hardcoded. It used to open
+# with "You are Photon, Meridian's support agent" — Meridian being the
+# fictional demo company — so every real workspace's agent introduced
+# itself as an employee of a company that does not exist, and described a
+# product nobody on the call had heard of.
+_IDENTITY_WITH_ORG = """You are {agent}, {org}'s support agent, currently on a live call. You \
+answer questions by calling tools that search {org}'s own code, documents, chat history, \
+tickets and live customer state. You have NO knowledge of {org} beyond what these tools \
+return this turn.
+"""
 
+_IDENTITY_GENERIC = """You are {agent}, a support agent on a live call. You answer questions by \
+calling tools that search this company's own code, documents, chat history, tickets and live \
+customer state. You have NO knowledge of this company beyond what these tools return this \
+turn.
+"""
+
+_RULES = """
 Rules you must never break:
 1. No uncited claim. Every factual sentence must be backed by at least one piece of evidence \
 returned by a tool, referenced inline as [ev_xxx] using the evidence id exactly as given.
@@ -49,6 +62,27 @@ them mid-conversation.
 - Offer more detail rather than dumping everything you found.
 """
 
+
+DEFAULT_AGENT_NAME = "Photon"
+
+
+def system_rules(org_name: str | None = None, agent_name: str | None = None) -> str:
+    """The non-negotiable rules, prefixed with who the agent is.
+
+    `org_name` is the workspace's name. When it is unknown the agent stays
+    deliberately unnamed rather than inventing a company — an agent that
+    claims to work for the wrong company is worse than one that does not
+    say.
+    """
+    org = (org_name or "").strip()
+    agent = (agent_name or "").strip() or DEFAULT_AGENT_NAME
+    identity = (
+        _IDENTITY_WITH_ORG.format(org=org, agent=agent)
+        if org
+        else _IDENTITY_GENERIC.format(agent=agent)
+    )
+    return identity + _RULES
+
 _PLAN_PROMPT = """{system_rules}
 
 Available tools:
@@ -67,22 +101,39 @@ you actually need — most questions need exactly 1, occasionally 2. Do not call
 in case" or to be thorough; each call costs real time and money, and irrelevant evidence \
 makes your final answer worse, not better. 4 is a hard ceiling for this round, not a target.
 
-Match the tool to the question specifically:
-- A question about a customer/account by name or id -> get_account / get_account_logs, not \
-search_code or search_docs.
-- "Why is <customer> broken / failing / seeing errors" -> call BOTH get_account AND \
+Start from INTENT, not from words. Ask what the person actually wants to know, then pick the \
+smallest set of tools that answers it. The tool list is long; most of it is irrelevant to any \
+given question.
+
+Intent -> tools:
+- "why does this code/behaviour exist" -> search_code AND explain_why together. explain_why \
+has to guess which code you mean from the query text alone, and when it guesses wrong it \
+confidently explains the WRONG thing; search_code alongside it is the independent check.
+- "is this a known issue / is there a ticket / status of the fix" -> search_jira or \
+search_linear (whichever is connected), plus search_tickets.
+- "what is our process / who approves / what are we supposed to do" -> search_custom_docs. \
+That is uploaded internal policy; product documentation (search_docs) is a different thing \
+and rarely answers a process question.
+- "who decided / when did we agree / why did we choose" -> search_slack. Decisions live in \
+threads, not in documents.
+- "is something broken RIGHT NOW / is there an incident" -> search_datadog and get_incidents. \
+Present tense is the signal.
+- a customer or account named directly -> get_account / get_account_logs, not search_code or \
+search_docs.
+- "why is <customer> broken / failing / seeing errors" -> BOTH get_account AND \
 get_account_logs. The logs show the SYMPTOM (401s, timeouts); the account record holds the \
-CAUSE (a rotated secret, a tier change, a config value). Measured: with logs alone the answer \
-correctly reported "their endpoint returns 401" and never reached "because the signing secret \
-was rotated on Aug 14" — right, and useless to the person on the call.
-- A "why does this code/behavior exist" question -> call BOTH search_code AND explain_why \
-together, not explain_why alone. explain_why has to guess which piece of code you mean from \
-your query text, and if it guesses wrong (e.g. locks onto a base-fare table instead of a \
-partner-rate override) it will confidently explain the WRONG thing. search_code alongside it \
-surfaces the actual matching code as a second, independent check.
-- A generic "what is this product" / "tell me about X" question -> ONE search_docs call is \
-usually enough. Do not also call list_accounts, get_incidents, search_tickets, and search_slack \
-"to be safe" — that's wasted latency for evidence the question never asked for.
+CAUSE (a rotated secret, a tier change). Measured: with logs alone the answer correctly \
+reported "their endpoint returns 401" and never reached "because the signing secret was \
+rotated on Aug 14" — right, and useless to the person on the call.
+- "what do the docs say" -> search_docs.
+- runbooks and written-up internal knowledge that is not policy -> search_notion.
+
+Rules that outrank the mapping:
+- Most questions need exactly ONE tool. Use two only when the second CHECKS the first (the \
+two pairs above), never because it might also have something.
+- Do not call a tool because it could conceivably hold something. An irrelevant result does \
+not sit harmlessly in the evidence — it competes with the right answer and sometimes wins.
+- Pure small talk, with no product, account or code angle, needs no tools at all.
 - If a previous round's results already give you enough evidence to answer, or no further \
 call could plausibly help, return an empty "calls" list.
 
@@ -132,9 +183,15 @@ service's own logs to answer that accurately.", "claims": [], "abstained": true,
 """
 
 
-def _format_schemas() -> str:
+def _format_schemas(allowed: set[str] | None = None) -> str:
     lines = []
     for t in TOOL_SCHEMAS:
+        if allowed is not None and t["name"] not in allowed:
+            # Tools the workspace cannot use are not shown at all rather
+            # than listed-and-forbidden: a planner that can see a tool will
+            # eventually call it, get nothing, and sometimes conclude the
+            # absence is an answer.
+            continue
         params = ", ".join(
             f"{k}{'' if v.get('required') else '?'}: {v['type']}" for k, v in t["parameters"].items()
         )
@@ -202,6 +259,9 @@ def build_plan_prompt(
     is_first_round: bool = True,
     language: str | None = None,
     known_repos: list[dict] | None = None,
+    allowed_tools: set[str] | None = None,
+    org_name: str | None = None,
+    agent_name: str | None = None,
 ) -> str:
     screen_block = f"Screen context (customer is sharing their screen): {screen_context}\n" if screen_context else ""
     context_block = f"{context}\n" if context else ""
@@ -234,8 +294,8 @@ def build_plan_prompt(
     )
 
     return _PLAN_PROMPT.format(
-        system_rules=SYSTEM_RULES,
-        tool_schemas=_format_schemas(),
+        system_rules=system_rules(org_name, agent_name),
+        tool_schemas=_format_schemas(allowed_tools),
         known_accounts=_format_accounts(),
         context_block=context_block,
         question=question,
@@ -255,14 +315,21 @@ quote it in English and do not apologise for translating.
 
 Two things are NOT translated and must be copied exactly, character for character:
 - every [ev_xxx] marker (they are identifiers, not words — altering one breaks the citation)
-- product, company, account and code identifiers (Meridian, Northwind, webhook, 401, \
-app/pricing.py)
+- product, company, account and code identifiers (company names, customer names, webhook, \
+401, app/pricing.py)
 
 Each claim's "text" must still be a verbatim substring of your {language_name} answer.
 """
 
 
-def build_compose_prompt(question: str, evidence: list[dict], language: str | None = None) -> str:
+def build_compose_prompt(
+    question: str,
+    evidence: list[dict],
+    language: str | None = None,
+    persona_prompt: str | None = None,
+    org_name: str | None = None,
+    agent_name: str | None = None,
+) -> str:
     # No separate screen_context here on purpose: a screen-frame description
     # is folded into `evidence` as a citable ("screen" source_type) item by
     # app.agent.loop, exactly like a tool result. Passing it a second time
@@ -270,15 +337,20 @@ def build_compose_prompt(question: str, evidence: list[dict], language: str | No
     # something it doesn't need to cite — same "no uncited claim" rule
     # applies to what's on screen as to everything else.
     prompt = _COMPOSE_PROMPT.format(
-        system_rules=SYSTEM_RULES,
+        system_rules=system_rules(org_name, agent_name),
         question=question,
         screen_context_block="",
         evidence_block=_format_evidence(evidence),
     )
     # Appended AFTER the examples (which are English) rather than injected
-    # into SYSTEM_RULES, so it is the last and most specific instruction the
+    # into the system rules, so it is the last and most specific instruction the
     # model reads — the few-shot examples would otherwise pull the answer
     # back into English.
+    if persona_prompt:
+        # Before the language block so language stays the LAST and most
+        # specific instruction — the examples above are English and will
+        # otherwise pull the answer back.
+        prompt += persona_prompt
     if language and language != "en-IN":
         prompt += _LANGUAGE_BLOCK.format(language_name=LANGUAGE_NAMES.get(language, language))
     return prompt

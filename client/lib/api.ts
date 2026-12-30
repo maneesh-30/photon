@@ -16,7 +16,16 @@ const BASE = process.env.NEXT_PUBLIC_BRAIN_API_URL || "http://localhost:8000";
 const TOKEN_KEY = "photon.token";
 const WORKSPACE_KEY = "photon.workspace";
 
-export type Workspace = { id: string; name: string; is_personal: boolean; role: string; created_at: string };
+export type Workspace = {
+  id: string;
+  name: string;
+  kind?: "individual" | "team";
+  /** What the agent is called here. Null means the product default. */
+  agent_name?: string | null;
+  is_personal: boolean;
+  role: string;
+  created_at: string;
+};
 export type Repo = {
   id: string;
   name: string;
@@ -127,8 +136,8 @@ export function logout() {
 }
 
 export const listWorkspaces = () => api<Workspace[]>("/api/workspaces");
-export const createWorkspace = (name: string) =>
-  api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name }) });
+export const createWorkspace = (name: string, kind: "individual" | "team") =>
+  api<Workspace>("/api/workspaces", { method: "POST", body: JSON.stringify({ name, kind }) });
 export type IngestEstimate = {
   range_human: string;
   seconds_low: number;
@@ -228,6 +237,9 @@ export type Meeting = {
   slug: string;
   title: string | null;
   workspace_id: string;
+  bot_types: string[];
+  language_mode: string;
+  enabled_sources: string[] | null;
   created_at: string;
   ended_at: string | null;
 };
@@ -241,3 +253,222 @@ export const getMeeting = (slug: string) => api<Meeting>(`/api/meetings/${slug}`
 
 export const transcriptUrl = (slug: string, download = false) =>
   `${BASE}/api/meetings/${slug}/transcript.md${download ? "?download=true" : ""}`;
+
+
+// ── Call setup ───────────────────────────────────────────────────────────
+export type BotType = { key: string; label: string; description: string; internal_caution: boolean };
+export type LanguageMode = { key: string; label: string; detail: string };
+export type CallSource = {
+  key: string;
+  label: string;
+  available: boolean;
+  detail: string;
+  default_enabled: boolean;
+  coming_soon: boolean;
+  tools: string[];
+};
+export type CallOptions = {
+  bot_types: BotType[];
+  language_modes: LanguageMode[];
+  sources: CallSource[];
+  default_enabled: string[];
+};
+
+export const getCallOptions = () => api<CallOptions>("/api/meetings/options/catalog");
+
+export const createConfiguredMeeting = (config: {
+  title?: string | null;
+  bot_types: string[];
+  language_mode: string;
+  enabled_sources: string[];
+}) => api<Meeting>("/api/meetings", { method: "POST", body: JSON.stringify(config) });
+
+export const updateMeetingConfig = (
+  slug: string,
+  config: { bot_types?: string[]; language_mode?: string; enabled_sources?: string[] }
+) => api<Meeting>(`/api/meetings/${slug}/config`, { method: "PATCH", body: JSON.stringify(config) });
+
+
+// ── Connecting sources ───────────────────────────────────────────────────
+export type ProviderField = {
+  key: string;
+  label: string;
+  secret?: boolean;
+  config?: boolean;
+  help?: string;
+};
+export type ProviderSpec = { fields: ProviderField[] };
+
+/** Linear / Notion / Datadog share one endpoint set; their forms are
+ * described by the server so a new provider needs no client change. */
+export const getConnectorProviders = () =>
+  api<Record<string, ProviderSpec>>("/api/integrations/connectors/providers");
+
+export const connectConnector = (
+  provider: string,
+  credentials: Record<string, string>,
+  config: Record<string, string>
+) =>
+  api<{ id: string; provider: string }>(`/api/integrations/connectors/${provider}`, {
+    method: "POST",
+    body: JSON.stringify({ credentials, config }),
+  });
+
+export const listConnectorResources = (connectionId: string) =>
+  api<{ resources: { id: string; name: string; selected: boolean }[]; note: string | null }>(
+    `/api/integrations/connectors/${connectionId}/resources`
+  );
+
+export const selectConnectorResources = (connectionId: string, resourceIds: string[]) =>
+  api<{ selected: string[] }>(`/api/integrations/connectors/${connectionId}/resources`, {
+    method: "POST",
+    body: JSON.stringify({ resource_ids: resourceIds }),
+  });
+
+export const connectJira = (site_url: string, account_email: string, api_token: string) =>
+  api<{ id: string }>("/api/integrations/jira", {
+    method: "POST",
+    body: JSON.stringify({ site_url, account_email, api_token }),
+  });
+
+export const startSlackInstall = () =>
+  api<{ url: string }>("/api/integrations/slack/connect", { method: "POST" });
+
+export const uploadCustomDoc = (form: FormData) =>
+  api<{ id: string; title: string; chunk_count: number }>("/api/custom-docs", {
+    method: "POST",
+    body: form,
+  });
+
+export const listCustomDocs = () =>
+  api<{ id: string; title: string; chunk_count: number }[]>("/api/custom-docs");
+
+
+// ── Waiting room ─────────────────────────────────────────────────────────
+export type Knock = { id: string; status: "pending" | "admitted" | "denied"; reason?: string };
+export type WaitingPerson = {
+  id: string;
+  display_name: string;
+  status: string;
+  created_at: string;
+  is_member: boolean;
+};
+
+/** Ask to be let into a call. Unauthenticated on purpose — external guests
+ * join by link and have no account. A signed-in member is auto-admitted. */
+export async function knockForCall(slug: string, displayName: string): Promise<Knock> {
+  const token = getToken();
+  const res = await fetch(`${BASE}/api/meetings/${slug}/knock`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ display_name: displayName }),
+  });
+  if (!res.ok) {
+    const detail = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, detail?.detail || "Could not ask to join");
+  }
+  return res.json();
+}
+
+export async function knockStatus(slug: string, knockId: string): Promise<Knock> {
+  const res = await fetch(`${BASE}/api/meetings/${slug}/knock/${knockId}`);
+  if (!res.ok) throw new ApiError(res.status, "That request is no longer valid");
+  return res.json();
+}
+
+export const listWaiting = (slug: string) => api<WaitingPerson[]>(`/api/meetings/${slug}/knocks`);
+
+export const decideKnock = (slug: string, knockId: string, admit: boolean) =>
+  api<Knock>(`/api/meetings/${slug}/knocks/${knockId}`, {
+    method: "POST",
+    body: JSON.stringify({ admit }),
+  });
+
+
+// ── GitHub, as one state ─────────────────────────────────────────────────
+// GitHub is two things that were previously surfaced separately: an
+// IDENTITY (this account is @someone, per user) and ACCESS (the app is
+// installed, per workspace, which is what can read code). Every surface
+// reads this one shape so they cannot disagree about whether it is
+// "connected".
+export type GithubStatus = {
+  identity: { linked: boolean; login: string | null };
+  access: { installations: { id: number; account: string; type: string }[]; repos_indexed: number };
+  state: "not_connected" | "identity_only" | "installed_no_repos" | "ready";
+  app_configured: boolean;
+};
+
+export const getGithubStatus = () => api<GithubStatus>("/api/integrations/github/status");
+
+export const GITHUB_STATE_LABEL: Record<GithubStatus["state"], string> = {
+  not_connected: "connect",
+  identity_only: "signed in — needs access",
+  installed_no_repos: "connected — pick repos",
+  ready: "connected",
+};
+
+
+/** Rename the workspace, or name its agent. The agent's name is what it
+ * calls itself in answers, announces on joining, and answers to as the wake
+ * word — so it is a real setting, not decoration. */
+export const updateWorkspace = (patch: { name?: string; agent_name?: string }) =>
+  api<Workspace>("/api/workspaces/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+// ── Workspace invites, join requests, members ──────────────────────────────
+// A code proves someone was pointed at the workspace; an owner's approval is
+// what actually grants access. See server/app/routers/workspaces.py — this
+// is the client half of that flow, which had no UI at all before.
+
+export type WorkspaceRole = "viewer" | "member" | "owner";
+
+export const getWorkspaceInvite = () =>
+  api<{ code: string | null }>("/api/workspaces/invite");
+
+export const rotateWorkspaceInvite = () =>
+  api<{ code: string }>("/api/workspaces/invite", { method: "POST" });
+
+export const revokeWorkspaceInvite = () =>
+  api<void>("/api/workspaces/invite", { method: "DELETE" });
+
+export const joinWorkspace = (code: string) =>
+  api<{ status: "already_member" | "pending"; workspace: { id: string; name: string } }>(
+    "/api/workspaces/join",
+    { method: "POST", body: JSON.stringify({ code }) }
+  );
+
+export type JoinRequest = {
+  id: string;
+  user_id: string;
+  email: string;
+  status: "pending" | "approved" | "rejected";
+  requested_at: string;
+};
+
+export const listJoinRequests = () => api<JoinRequest[]>("/api/workspaces/requests");
+
+export const decideJoinRequest = (requestId: string, approve: boolean, role: WorkspaceRole = "member") =>
+  api<{ status: string }>(`/api/workspaces/requests/${requestId}`, {
+    method: "POST",
+    body: JSON.stringify({ approve, role }),
+  });
+
+export type WorkspaceMember = {
+  user_id: string;
+  email: string;
+  role: WorkspaceRole;
+  joined_at: string;
+};
+
+export const listWorkspaceMembers = () => api<WorkspaceMember[]>("/api/workspaces/members");
+
+export const changeMemberRole = (userId: string, role: WorkspaceRole) =>
+  api<{ user_id: string; role: WorkspaceRole }>(`/api/workspaces/members/${userId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ role }),
+  });
+
+export const removeMember = (userId: string) =>
+  api<void>(`/api/workspaces/members/${userId}`, { method: "DELETE" });

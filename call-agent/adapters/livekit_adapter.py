@@ -30,6 +30,10 @@ log = structlog.get_logger()
 # models (bulbul TTS / saaras STT), which is the only way this agent can
 # speak Telugu, Tamil or Hindi at all — deepgram's aura-2-thalia-en is
 # English-only.
+# Deployment-wide fallback. The MEETING's own language_mode overrides it
+# when the worker can fetch the call config — the stack is a per-call
+# decision (an English-only support call wants Deepgram's lower latency; a
+# call with Telugu speakers needs Sarvam), not a property of the server.
 VOICE_STACK = os.environ.get("VOICE_STACK", "deepgram").strip().lower()
 SARVAM_TTS_MODEL = os.environ.get("SARVAM_TTS_MODEL", "bulbul:v3")
 SARVAM_TTS_SPEAKER = os.environ.get("SARVAM_TTS_SPEAKER") or None
@@ -38,10 +42,27 @@ SARVAM_TTS_SPEAKER = os.environ.get("SARVAM_TTS_SPEAKER") or None
 SARVAM_STT_MODEL = os.environ.get("SARVAM_STT_MODEL", "saaras:v3")
 SARVAM_STT_LANGUAGE = os.environ.get("SARVAM_STT_LANGUAGE", "unknown")
 
-ANNOUNCEMENT = (
-    "Hi, I'm Meridian's support agent. I'm listening and taking notes — "
+# What the agent says on joining. The company name is filled in from the
+# call's own workspace when there is one; it used to name the fictional demo
+# company on every real call.
+ANNOUNCEMENT_TEMPLATE = (
+    "Hi, I'm {agent}, {org}'s support agent. I'm listening and taking notes — "
     "let me know if you'd like me off."
 )
+ANNOUNCEMENT_GENERIC = (
+    "Hi, I'm {agent}. I'm listening and taking notes — "
+    "let me know if you'd like me off."
+)
+
+
+def announcement_for(org_name: str | None, agent_name: str | None = None) -> str:
+    org = (org_name or "").strip()
+    agent = (agent_name or "").strip() or "Photon"
+    return (
+        ANNOUNCEMENT_TEMPLATE.format(org=org, agent=agent)
+        if org
+        else ANNOUNCEMENT_GENERIC.format(agent=agent)
+    )
 
 # Topic the browser filters on (client/app/call/TraceBridge.tsx) so trace
 # events never get confused with chat or any other data traffic.
@@ -85,16 +106,26 @@ class _InterceptAgent(agents.Agent):
 class LiveKitAdapter:
     """Implements TransportAdapter (speak/cancel_speech/announce)."""
 
-    def __init__(self, ctx: agents.JobContext, callbacks: SessionCallbacks):
+    def __init__(
+        self,
+        ctx: agents.JobContext,
+        callbacks: SessionCallbacks,
+        voice_stack: str | None = None,
+        org_name: str | None = None,
+        agent_name: str | None = None,
+    ):
         self._ctx = ctx
         self._callbacks = callbacks
         self._session: agents.AgentSession | None = None
         self._screen_task: asyncio.Task | None = None
         self._tts = None
         self._tts_language: str | None = None
+        self._voice_stack = (voice_stack or VOICE_STACK).strip().lower()
+        self._org_name = org_name
+        self._agent_name = agent_name
 
     def _build_stt(self):
-        if VOICE_STACK == "sarvam":
+        if self._voice_stack == "sarvam":
             from livekit.plugins import sarvam
 
             log.info("livekit_adapter.stt", vendor="sarvam", model=SARVAM_STT_MODEL,
@@ -104,7 +135,7 @@ class LiveKitAdapter:
         return deepgram.STT(model="nova-3")
 
     def _build_tts(self):
-        if VOICE_STACK == "sarvam":
+        if self._voice_stack == "sarvam":
             from livekit.plugins import sarvam
 
             log.info("livekit_adapter.tts", vendor="sarvam", model=SARVAM_TTS_MODEL,
@@ -143,7 +174,7 @@ class LiveKitAdapter:
             room=self._ctx.room,
             room_input_options=agents.RoomInputOptions(video_enabled=True),
         )
-        await self.announce(ANNOUNCEMENT)
+        await self.announce(announcement_for(self._org_name, self._agent_name))
 
     def _current_speaker_id(self) -> str:
         """Identity of the participant the session is actually listening to.
@@ -304,7 +335,7 @@ class LiveKitAdapter:
         so this is a no-op there rather than an error: the answer still
         gets spoken, just in an English voice.
         """
-        if not language or language == self._tts_language or VOICE_STACK != "sarvam":
+        if not language or language == self._tts_language or self._voice_stack != "sarvam":
             return
         try:
             self._tts.update_options(target_language_code=language)
