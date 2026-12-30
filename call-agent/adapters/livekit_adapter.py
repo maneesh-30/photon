@@ -47,6 +47,12 @@ ANNOUNCEMENT = (
 # events never get confused with chat or any other data traffic.
 TRACE_TOPIC = "photon.trace"
 
+# Participants poke the agent to address it. Without this the session
+# listens to whoever LiveKit happened to link first and answers every
+# utterance from them — unworkable once a call has several humans and
+# external guests on it.
+POKE_TOPIC = "photon.poke"
+
 _SCREEN_FRAME_INTERVAL_SPEAKING = 1.0  # ~1 fps while someone is speaking
 _SCREEN_FRAME_INTERVAL_IDLE = 1.0 / 0.3  # ~0.3 fps otherwise
 _SCREEN_FRAME_MAX_DIM = 1024
@@ -57,15 +63,22 @@ class _InterceptAgent(agents.Agent):
     always prevents LiveKit's own (unconfigured) LLM node from also trying
     to generate a reply — this agent never composes an answer itself."""
 
-    def __init__(self, callbacks: SessionCallbacks, speaker_id: str):
+    def __init__(self, callbacks: SessionCallbacks, speaker_id_fn):
         super().__init__(instructions="unused — this agent never generates its own replies")
         self._callbacks = callbacks
-        self._speaker_id = speaker_id
+        # A callable, not a fixed string: who is speaking changes during a
+        # call, and it was previously captured ONCE at construction — as
+        # the agent's own identity, so every human utterance was attributed
+        # to the agent. Visible in the logs as
+        # `speech_finalized speaker_id=agent-AJ_...` for things a person
+        # said. Everything that depends on identity (transcripts,
+        # per-speaker source scoping) was wrong because of it.
+        self._speaker_id_fn = speaker_id_fn
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         text = (new_message.text_content or "").strip()
         if text:
-            await self._callbacks.on_speech(text, self._speaker_id, is_final=True)
+            await self._callbacks.on_speech(text, self._speaker_id_fn(), is_final=True)
         raise StopResponse()
 
 
@@ -112,9 +125,10 @@ class LiveKitAdapter:
             tts=self._tts,
             vad=silero.VAD.load(),
         )
-        agent = _InterceptAgent(self._callbacks, speaker_id=self._local_speaker_id())
+        agent = _InterceptAgent(self._callbacks, speaker_id_fn=self._current_speaker_id)
 
         self._ctx.room.on("track_subscribed", self._on_track_subscribed)
+        self._ctx.room.on("data_received", self._on_data_received)
         # `track_subscribed` only fires for tracks that arrive AFTER this
         # handler is attached — and ctx.connect() above has already run, so
         # a participant who was ALREADY sharing their screen when the agent
@@ -131,8 +145,61 @@ class LiveKitAdapter:
         )
         await self.announce(ANNOUNCEMENT)
 
-    def _local_speaker_id(self) -> str:
+    def _current_speaker_id(self) -> str:
+        """Identity of the participant the session is actually listening to.
+
+        LiveKit's RoomIO links exactly ONE participant at a time
+        (`linked_participant` / `set_participant`), so this is unambiguous
+        — and it is the human, not us. Falls back to the local identity
+        only if nothing is linked yet, which should not happen for a real
+        turn.
+        """
+        room_io = getattr(self._session, "_room_io", None) or getattr(self._session, "room_io", None)
+        linked = getattr(room_io, "linked_participant", None) if room_io else None
+        if linked is not None and getattr(linked, "identity", None):
+            return linked.identity
+        log.warning("livekit_adapter.speaker_unresolved")
         return self._ctx.room.local_participant.identity or "unknown"
+
+    def _on_data_received(self, packet: rtc.DataPacket) -> None:
+        """A participant pressed "Ask Photon".
+
+        LiveKit's AgentSession listens to exactly ONE participant at a time
+        (RoomIO.linked_participant), so a poke is not just an intent
+        signal — it is how we choose whose microphone the agent is on. It
+        also makes attribution certain, which matters because the answer
+        may draw on that person's own private sources.
+
+        The identity comes from the packet's sender, not from its payload:
+        LiveKit tells us who actually sent it, so nobody can poke as
+        somebody else.
+        """
+        if packet.topic != POKE_TOPIC:
+            return
+        participant = packet.participant
+        if participant is None:
+            log.warning("livekit_adapter.poke_without_sender")
+            return
+        asyncio.create_task(self._link_speaker(participant))
+
+    async def _link_speaker(self, participant: rtc.RemoteParticipant) -> None:
+        room_io = getattr(self._session, "_room_io", None) or getattr(self._session, "room_io", None)
+        if room_io is None:
+            log.warning("livekit_adapter.poke_no_room_io")
+            return
+        try:
+            current = getattr(room_io.linked_participant, "identity", None)
+            if current != participant.identity:
+                room_io.set_participant(participant.identity)
+            log.info(
+                "livekit_adapter.poked",
+                identity=participant.identity,
+                name=participant.name,
+                previous=current,
+            )
+            await self._callbacks.on_poke(participant.identity, participant.name or participant.identity)
+        except Exception as exc:  # noqa: BLE001 - a bad poke must not end the call
+            log.error("livekit_adapter.poke_failed", error=str(exc))
 
     def _attach_existing_screenshare(self) -> None:
         for participant in self._ctx.room.remote_participants.values():
