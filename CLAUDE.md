@@ -109,6 +109,552 @@ cut order ranks tight voice/UI sync low ("tool trace pills, live — nice,
 not load-bearing"). Noting it here rather than silently leaving the
 question unaddressed.
 
+### Live — Sarvam switched on for the whole voice stack (STT + TTS)
+
+`call-agent/.env` now sets `VOICE_STACK=sarvam` with the real
+`SARVAM_API_KEY` (copied from `server/.env`, where the user had put it),
+`SARVAM_TTS_MODEL=bulbul:v3`, `SARVAM_STT_MODEL=saaras:v3`. **The code
+default is still deepgram** — this is a config switch, not a code change,
+so removing those lines reverts everything.
+
+**Measured TTS time-to-first-audio through the actual LiveKit plugin**
+(WebSocket streaming, which is what a call pays — not REST synthesis).
+Sarvam publishes no latency figures at all, so this is the only source:
+
+| model | en-IN | hi-IN | te-IN | ta-IN |
+|---|---|---|---|---|
+| `bulbul:v3` | 1.06-1.31s | 1.09-1.11s | 1.25-1.43s | **1.90-2.11s** |
+| `bulbul:v2` | 0.76s | 0.68-1.78s | 0.42-0.63s | 0.35-0.66s |
+
+So v3 costs roughly **+0.5 to +1.4s of speaking latency** over v2, worst
+in Tamil. On top of a ~2.2s turn that puts first audio at ~3.5-4.3s (v3)
+vs ~2.6-3.0s (v2). `SARVAM_TTS_MODEL=bulbul:v2` is a one-line switch if
+the demo needs the speed more than the prosody.
+
+**Verified live, on a real LiveKit call** (synthesized the caller's Telugu
+question with Sarvam TTS and published it as a real microphone track —
+the only way to exercise Sarvam STT without a Telugu speaker):
+`saaras:v3` transcribed **"బెంగళూరులో ధరలు ఎందుకు వేరుగా ఉన్నాయి? కారణం
+చెప్పండి."** exactly, in native script, which is what makes the
+script-based language detection work; `tts_language_switched language=te-IN`
+fired; the answer came back spoken in Telugu.
+
+**Two real defects that only a live call exposed:**
+
+1. **The planner ignored non-English "why" questions.** Both the live
+   Telugu turn and the earlier Tamil one fell back to a generic account
+   lookup and answered "Bangalore is Calico Transit's home city" —
+   grounded in real evidence, but not the question asked. The first
+   language hint ("translate their intent") wasn't specific enough. It now
+   gives an ordered procedure: translate to English FIRST, then apply the
+   tool-matching rules to the English version, and it names the
+   why-markers explicitly (`కారణం / ஏன் / क्यों`). After: all four
+   languages pick `search_code + explain_why` and answer correctly, 2.1-2.9s.
+
+2. **The abstention read internal tool names aloud.** Heard live, in
+   Telugu: "నేను search_code, search_docs చూశాను..." — the agent
+   pronouncing `search_code` mid-sentence. That breaks the voice rule
+   "lead with the finding, not the method", which had only ever been
+   applied to composed answers, never to the hand-written abstention. It
+   no longer names tools in any language; the tool pills in the evidence
+   panel are where that belongs.
+
+English is unaffected: eval 16/16, median 2133ms. 99 call-agent tests pass.
+
+**Known limit, unchanged**: STT accuracy is now the weakest link, not the
+agent. One synthesized Telugu utterance came back with "ఎందుకు" (why)
+transcribed as "ఇందుకు" (for this), turning the question into a statement
+— the agent correctly abstained rather than guessing, but a mis-heard word
+is a mis-answered question. `SARVAM_STT_LANGUAGE=te-IN` (instead of the
+`unknown` auto-detect default) is the first thing to try if a specific
+language dominates a call.
+
+### Feature — multilingual voice (Telugu/Tamil/Hindi/English) behind `VOICE_STACK`
+
+The user wants Indic language support and asked for the whole path behind
+an env var. TTS was the easy third; the work is that **three things have
+to line up — hear it, answer in it, speak it** — and the corpus is English
+throughout, so the answer has to be composed in the caller's language
+while citing English evidence.
+
+**Env vars (all optional, defaults keep today's behaviour exactly):**
+
+| var | default | meaning |
+|---|---|---|
+| `VOICE_STACK` | `deepgram` | `sarvam` swaps STT+TTS to Sarvam's Indic models |
+| `SARVAM_API_KEY` | — | required only when `VOICE_STACK=sarvam` |
+| `SARVAM_TTS_MODEL` | `bulbul:v3` | `bulbul:v2` is half the credits, fewer voices |
+| `SARVAM_TTS_SPEAKER` | plugin default (`shubh`) | any v3 speaker |
+| `SARVAM_STT_MODEL` | `saaras:v3` | with `language=unknown` it auto-detects |
+| `AGENT_REPLY_LANGUAGE` | `auto` | pin to `te-IN`/`ta-IN`/`hi-IN`/`en-IN` to force one language |
+
+**1. Hearing it** — `deepgram.STT(nova-3)` / `aura-2-thalia-en` (English
+only) vs `sarvam.STT(saaras:v3, language="unknown")` /
+`sarvam.TTS(bulbul:v3)`. Both plugin imports are lazy inside
+`_build_stt`/`_build_tts`, so the default path doesn't need the package
+installed. `livekit-plugins-sarvam` is in requirements.txt as optional.
+
+**2. Knowing which language** — `call-agent/language.py`, by **Unicode
+script**, not a model or an API call: Telugu, Tamil and Devanagari occupy
+disjoint code-point blocks, so there is nothing to infer and it costs
+nothing. It works identically behind either vendor, which is the point.
+Code-mixed speech is the norm on Indian support calls, so the bar is a
+*plurality* of letters (≥20%), not a majority — "sir webhook fail
+అవుతోంది" is answered in Telugu, while one stray Indic word in a long
+English sentence doesn't flip the reply. **Its one real limitation**: it
+needs STT to emit native script. If an STT romanises Telugu as Latin
+("meeru ela unnaru") every heuristic here sees English — that is what
+`AGENT_REPLY_LANGUAGE` is for.
+
+**3. Answering in it** — `build_compose_prompt(..., language=)` appends a
+language block AFTER the few-shot examples (which are English and would
+otherwise pull the answer back into English). It says: translate the
+MEANING of the English evidence, but copy every `[ev_xxx]` marker and
+every product/account identifier character for character, and keep each
+claim's `text` a verbatim substring of the translated answer. Verified:
+claims really do stay verbatim substrings in all four languages, so
+`verifier.py` still strips uncited claims in-language.
+
+**4. Speaking it** — `TransportAdapter.speak()` gained an optional
+`language`. Sarvam's plugin exposes `update_options()`, so one
+`AgentSession` retargets TTS per turn — a caller can switch from Hindi to
+English mid-call without rebuilding the session. On Deepgram it is a
+deliberate no-op (aura-2 is English-only): the answer still gets spoken,
+just in an English voice, rather than erroring.
+
+**Two bugs this work exposed, both language-independent:**
+- `verifier.py`'s `_MARKER_RE` was `\[(ev_[0-9a-f]+)\]` — it matched
+  nothing at all in `[ev_80abd768, ev_33f954d5]`, which the compose model
+  routinely emits. On the no-structured-claims path a perfectly well-cited
+  answer was therefore treated as having zero valid markers and **thrown
+  away as an abstention**. Now matches ids anywhere; 5 new tests in
+  `server/tests/test_verifier.py`.
+- `_no_evidence_abstention()` said "I checked any tools" when no tool ran
+  — broken English, shipped since Phase 3. That case now has its own
+  sentence, and the whole abstention is localised (it is built without an
+  LLM by design, so it can only be multilingual if pre-written).
+
+**Also localised the 0ms fast path**: Indic greetings (నమస్కారం, வணக்கம்,
+नमस्ते …) now hit the same instant canned reply English does — measured
+**0ms**, versus 2.3s when it fell through to the full pipeline.
+
+**A real failure caught while testing, worth keeping**: the Tamil version
+of the Bangalore question first answered *"Bangalore is your home city"* —
+grounded in real evidence, but the WRONG evidence. The planner was reading
+Tamil and quietly fell back to a generic account lookup instead of
+`search_code` + `explain_why`. Fixed with a plan-prompt hint (only added
+for non-English turns) telling it the corpus and every tool argument are
+English and to translate intent itself. **Planning deliberately stays in
+English** — translating the planner's input buys nothing but a new way for
+tool selection to go wrong.
+
+**Verified end to end** through the real `Orchestrator` with a mock
+adapter against the live brain-api, no Sarvam key needed for any of it:
+
+```
+   0ms  te-IN  నమస్కారం                    -> instant Telugu greeting
+3619ms  te-IN  Telugu pricing question     -> correct, cited, in Telugu
+2922ms  ta-IN  Tamil pricing question      -> correct, cited, in Tamil
+2459ms  hi-IN  Hindi pricing question      -> correct, cited, in Hindi
+2281ms  en-IN  English pricing question    -> unchanged
+   1ms  --     "One sec, the phone."       -> silent
+```
+
+Citation markers stripped from every spoken line, present in every
+published one. English path re-checked after the change: eval 16/16,
+median 2053ms. 99 tests pass in `call-agent/tests/`, 9 in `server/tests/`.
+
+**Untested, needs a key**: the Sarvam plugins themselves. Construction is
+verified (both build, and `update_options` switches te-IN/ta-IN/hi-IN/en-IN
+cleanly), but no audio has been synthesised — and **Sarvam publishes no
+TTS latency figures**, which is the number that matters for a live call.
+Benchmark v2 vs v3 TTFB before the demo.
+
+### Fix — screen share was silently dead: `from_track()` is keyword-only
+
+Found while the user live-tested screen share. They shared their screen and
+asked "You please check that and help me open the search bar?" and got
+"I don't have screen-sharing capabilities or visibility into your display."
+
+The log said the track WAS subscribed
+(`livekit_adapter.screen_share_subscribed participant=rishik`), the
+utterance DID match `VISUAL_HINT_RE` ("help me open"), the small-talk gate
+passed it through, Pillow was installed, and **no error appeared
+anywhere** — worker log or server log.
+
+**Root cause**: `rtc.VideoStream.from_track()` is **keyword-only**
+(`(*, track, loop=None, format=None, capacity=0)`). The adapter called it
+positionally, so it raised `TypeError` immediately — and that line sat
+*outside* the pump's `try/except`, inside a task created with
+`asyncio.create_task()` that nothing ever awaits. The exception was
+therefore swallowed whole. Perfect silence: subscription logged, zero
+frames, no traceback. This has been broken since Phase 4; the feature was
+only ever tested by posting a frame straight to the brain-api, never
+through a live LiveKit screen-share track, which is exactly the seam that
+was wrong.
+
+**Fixes:**
+- `from_track(track=track, format=...)` — keyword.
+- The stream is now created INSIDE the try, so any future failure is
+  logged as `screen_pump_error` (with the exception type) instead of
+  disappearing.
+- New `screen_pump_started` and `screen_frames_flowing` (first frame, then
+  every 30th) log lines. Silence used to be indistinguishable from
+  "working fine, nobody asked a visual question yet."
+
+**Regression guard** — `call-agent/tests/test_adapter_api.py`, static
+checks that need no LiveKit room: the SDK signature really is keyword-only,
+the adapter passes `track=`/`format=` as keywords with zero positional
+args, and `from_track()` is lexically inside the pump's `try` block. 70
+tests pass in that suite.
+
+**A hypothesis the experiment killed**: the first suspicion was that
+`AgentSession`'s RoomIO (`RoomInputOptions(video_enabled=True)`) was
+consuming the track and starving our second `VideoStream`. Tested it
+directly — published a real screenshare track into a scratch room,
+subscribed, attached two `VideoStream`s to the same track: **both received
+12 frames in 4s**. So two consumers are fine and `video_enabled` was left
+alone. Worth recording, because "two readers on one track" is a plausible-
+sounding explanation that would have sent the next person down the wrong
+path.
+
+### Fix — the agent was reading citation ids out loud
+
+Caught by the user in a live call. The composed answer carries inline
+`[ev_xxx]` markers (that's the grounding contract, and the evidence panel
+renders them as chips), but TTS reads them literally, so Photon actually
+said: *"Meridian is a B2B booking and scheduling platform, ev 20021cda."*
+
+`call-agent/speech.py` (new) — `for_speech()` strips citation markers with
+one regex, applied ONLY on the path to `adapter.speak()`. The structured
+answer published to the browser keeps every marker, so citation chips,
+claims and the verifier are all untouched — this is purely the split
+between what's shown and what's spoken, which the voice rules already
+assume ("never read a file path or line number aloud; it's shown on
+screen instead").
+
+The pattern handles the three shapes that actually occur: a lone marker,
+several ids inside one bracket (`[ev_80abd768, ev_4879aa12]` — the compose
+model really does emit these), and runs of adjacent markers. It also eats
+the space *before* the bracket, so "platform [ev_x]." closes up to
+"platform." rather than leaving "platform ." for the TTS to pause on. Non-
+citation brackets are left alone (`The field [webhook_url] is empty`).
+
+**Verified**: 9 new tests in `call-agent/tests/test_speech.py` (67 total
+in that suite, all passing), plus end to end through the real
+`Orchestrator` — spoken text "Bangalore has a reseller and referral
+agreement in place for partner-tier accounts." vs the same turn's
+published-to-UI text ending "...accounts [ev_80abd768]." Markers absent
+from one, intact in the other.
+
+### Fix — vision call 4.0s -> 1.3s, and a per-call TLS handshake tax on everything
+
+The screen-share audit measured a visual turn at 7.4s, of which the vision
+call alone was 4.0s. Benchmarked the same way as the text model: a real
+frame with known strings drawn on it, **scored on whether the description
+still READ the screen**, not just on speed.
+
+| vision model | latency | read the screen? |
+|---|---|---|
+| `google/gemini-3.7-flash` (was) | 3.55s / 3.78s | 3/3 |
+| `google/gemini-3.1-flash-lite` | 1.27s / 1.57s | 3/3 |
+| **`google/gemini-3.5-flash-lite`** | **1.03s / 1.96s** | **3/3** |
+
+`openrouter_vision_model` is now `gemini-3.5-flash-lite` — the same model
+as the text path, so there is one model to reason about instead of two.
+
+**Two things measured and deliberately NOT changed**: shrinking the frame
+does not help (768px was no faster, and 512px was no faster AND dropped an
+on-screen string — legibility is the whole point of a screen frame), and a
+terser prompt capped at 120 output tokens was no faster than the careful
+300-token one, so the prompt keeps its "do not guess at anything outside
+the frame" wording. Both were plausible optimisations that the measurement
+killed.
+
+**Then a bigger find.** The same vision call took ~1.1s in the bench but
+~2.0s through the agent. The difference: `openrouter.py` used
+`httpx.post()`, which opens a **fresh TCP + TLS connection on every
+call** — and a turn makes 2-3 of them, so the handshake was being paid 2-3
+times per question, on the text path too. Replaced with one pooled
+module-level `httpx.Client` (thread-safe, which matters because these run
+in a thread executor; 300s keepalive).
+
+**Results — visual turn 7.36s -> 3.25s:**
+
+```
+before:  vision 3997ms  plan 1363ms  compose 1954ms  = 7356ms
+after:   vision 1257ms  plan 1034ms  compose  883ms  = 3250ms
+```
+
+**And the text path got faster for free**, mostly in the tail, because the
+handshake tax is gone: median 2375 -> **2065ms**, p90 2976 -> **2181ms**,
+max 3538 -> **2494ms**, and **12/12 under 3s** where it was 10/12 (the two
+stragglers were exactly this).
+
+**Accuracy re-checked after the change**, since a model swap is exactly
+the kind of thing that trades correctness for speed: `evals/agent_eval.py`
+base **24/24** (median 2013ms), HARD **15/16** (the same over-strict
+tool-count threshold as before, not a wrong answer), and all 58
+`call-agent/tests/` pass. One caveat seen in a separate 12-run sample: the
+S3 retry-count question abstained once where it normally answers — the
+eval hit it 3/3, so it reads as occasional compose variance rather than a
+regression, but it is worth watching during a demo.
+
+### Audit — screen share, code-level (2 real defects found and fixed)
+
+The user asked for a code-only check of the screen-share path (no browser
+test). Traced end to end: browser publishes SOURCE_SCREENSHARE ->
+`livekit_adapter._on_track_subscribed` -> `_pump_screen_frames` (VideoStream
+-> Pillow -> JPEG, 1024px cap, 1fps/0.3fps by speaking state) ->
+`orchestrator.on_frame` (buffers only `source == "screen"`) ->
+`_wants_visual_context` -> base64 -> `/api/agent/ask/stream` ->
+`_decode_frame` -> `answer_question(screen_image_bytes=...)` ->
+`describe_screen` -> a citable `source_type: "screen"` evidence item.
+The plumbing itself was intact — including through the streaming refactor
+(`_ask_brain` does forward `screen_image_base64`) and the small-talk gate
+(every screen-shaped utterance classifies as ANSWER, verified in tests).
+
+**Defect 1 — an already-active screen share was invisible.**
+`track_subscribed` only fires for tracks arriving AFTER the handler is
+attached, and `ctx.connect()` runs before it. So if the customer was
+already sharing when the agent joined, no frame ever arrived — silently,
+with the agent answering "I don't have access to your screen." **This is
+the common case, not an edge case**: it happens on every worker restart
+and every re-dispatch into a call already in progress (which happened
+twice during this session alone). Fixed with `_attach_existing_screenshare()`,
+sweeping `room.remote_participants` for a subscribed screenshare
+publication at startup. Also added `_start_screen_pump()`, which cancels a
+previous pump task before replacing it — stopping and restarting a share
+mid-call used to leak the old task.
+
+**Defect 2 — buffered frames never expired.** `latest_screen_frame_at`
+was written and never read; `_wants_visual_context` only checked `is not
+None`. When a share stops the pump ends but the last frame stays buffered
+forever, so "what's on my screen?" twenty minutes later would confidently
+describe a screen that no longer exists — real bytes, dead reality, and
+the sort of thing the standing "never fabricate" rule exists to prevent.
+Fixed with `SCREEN_FRAME_TTL_SECONDS = 30` (frames arrive at 0.3-1fps
+during an active share, so anything older means sharing stopped); a stale
+frame is dropped AND cleared.
+
+**Also widened `VISUAL_HINT_RE`** for deictic phrasing — "what am I
+looking at", "does this look right", "am I in the right place", "what does
+this say", "where do I click". None contain the word "screen", so all were
+previously missed. Safe to add because a frame is only ever attached when
+one is genuinely fresh, i.e. the customer is sharing right now.
+
+**Verified without a browser**: 58 tests in `call-agent/tests/` pass
+(`test_screen_frame.py` covers camera-frames-are-not-screen-frames, fresh
+frame used, stale frame dropped and cleared, no frame = not visual,
+non-visual question never attaches one). Then the full path in one
+process: a synthesized frame showing "Status: FAILING — last 47 deliveries
+returned 401" pushed through the real `Orchestrator` against the live
+brain-api produced "Your webhook delivery is failing with 401 errors
+[ev_d66d6fb9]. The last forty-seven deliveries were rejected" — the "47"
+appears nowhere in the seed corpus, so that is genuinely read off the
+image, not recalled.
+
+**Latency note**: a visual turn costs much more than a text one —
+measured `vision 3997ms + plan 1363ms + tools 1ms + compose 1954ms =
+7.4s`. The vision call alone is bigger than an entire normal turn. If
+sub-3s matters for screen-share questions too, that call is the target
+(smaller frame, or a faster vision model — the same measure-first
+approach as `evals/agent_eval.py`).
+
+**Untested by this audit** (needs a real browser, by definition): that
+Chrome's screen-share track actually reaches the worker as
+SOURCE_SCREENSHARE and that Pillow decodes those real frames. Every layer
+above that is now exercised.
+
+### Fix — a greeting cost 4.5s and a needless search (open-mic fallout)
+
+Caught by the user in a live call, with the trace panel showing exactly
+why: **"Hello. How are you?" → plan 2.4s → `search_docs` 660ms → compose
+1.4s → 4.5s total**, to reply "Meridian is a B2B booking and scheduling
+platform." Correct and cited, and completely unnecessary — nobody asked
+what Meridian is. Root cause is the dropped wake word: with open mic,
+EVERY finalized utterance became a full pipeline turn, so the agent both
+burned latency on greetings and would talk over people who weren't
+addressing it. This is the "lighter-weight local gate" the wake-word
+removal note predicted would be needed.
+
+**`call-agent/small_talk.py` (new)** — regex-only triage, no LLM, no
+network, microseconds. Three outcomes: `GREETING` (instant canned line),
+`IGNORE` (say nothing at all), `ANSWER` (the real pipeline).
+
+The bias is deliberately asymmetric, and that's the whole design:
+silently ignoring a real customer question is far worse than wasting a
+turn on a greeting. So anything carrying a question mark, an interrogative,
+or a product/account word (`webhook`, `northwind`, `pricing`, `401`, …)
+goes to the pipeline no matter what else it matches — which is why
+"northwind's webhooks are broken" (no interrogative at all) and "hi
+Photon, why is Calico billed differently?" (starts with a greeting) both
+still get answered. Filler is matched as CHAINED CLAUSES, not one
+anchored alternation: real ambient speech is "yeah sorry", "One sec, the
+phone." — the single-pattern version only caught one-word cases.
+
+`orchestrator.py` calls it before anything else in `_handle_turn`, and
+still publishes a `turn.fastpath` trace event so the advanced panel shows
+a deliberate 0ms path rather than going blank as if the turn were missed
+(`client/lib/trace.ts` renders it as "Greeting — answered locally" /
+"Ambient speech — ignored"). The canned greeting makes no factual claim,
+so the "no uncited claim" rule is untouched — there is nothing to cite.
+
+**Verified**: `call-agent/tests/test_small_talk.py` — 37 cases, all
+passing, built from real live-test utterances plus the voice-shaped cases
+in `server/evals/agent_eval.py`'s HARD set. Then end to end through the
+real `Orchestrator` against a mock adapter: greeting **0ms** + instant
+reply, "One sec, the phone." **0ms** + silence, "yeah okay" **0ms** +
+silence, and the Bangalore question still runs the full pipeline and
+answers correctly.
+
+`call-agent/.venv` now has pytest (dev-only, not in requirements.txt).
+
+### Eval — is it still accurate after the latency work? (`server/evals/`)
+
+The user pushed back on the latency result: fast is worthless if tool
+selection got worse. Fair — the latency commit's evidence was 12
+happy-path runs. So there is now a real eval harness,
+**`server/evals/agent_eval.py`**, run it before trusting any change to
+the model, the prompts, or the tool-selection guidance:
+
+```
+cd server && .venv/bin/python evals/agent_eval.py <model> [trials]
+HARD=1 .venv/bin/python evals/agent_eval.py <model> [trials]
+```
+
+The model is a CLI arg rather than read from config specifically so two
+models can be A/B'd on identical cases. Four things are scored per run,
+independently: **tools** (did the planner call what the question needs,
+and not a pile of extras), **content** (does the answer contain the known
+ground truth from the seed corpus, and none of the known WRONG answers —
+e.g. the documented "Bangalore isn't a special case" regression is a
+literal `forbid` string), **abstain** (did it abstain exactly when it
+should), **cites** (is every `[ev_xxx]` marker a real id from that turn —
+a fabricated locator is a build-breaking bug, per the standing rule).
+
+Two case sets. The base set is the demo scenarios. The HARD set exists
+because the base set is written English and **a voice agent never gets
+written English** — it includes unpunctuated lowercase ASR output, a
+disfluent transcript ("uh so the webhooks for north wind are failing can
+you check"), an account referenced only indirectly ("our Mumbai
+customer"), a customer that doesn't exist (must abstain, not invent),
+ambient small talk that open-mic will pick up mid-call, and a question
+whose answer is nowhere in the corpus.
+
+**Results — `gemini-3.5-flash-lite` (the new, fast model):**
+
+| set | runs | tools | content | abstain | cites | all | median |
+|---|---|---|---|---|---|---|---|
+| base | 24 | 24/24 | 24/24 | 24/24 | 24/24 | **24/24** | 2216ms |
+| hard | 16 | 15/16 | 16/16 | 16/16 | 16/16 | **15/16** | 2288ms |
+
+The single flag was an over-strict threshold in the eval, not a bad
+answer: one `conflict-docs` run called 4 tools where the case allowed 3.
+Its answer was correct ("the code actually does three retries over a much
+shorter window [ev_...] rather than five over 24 hours [ev_...]").
+
+**A/B against the old `deepseek-v4-flash` on the identical base set**:
+**0/8 runs passed** before I stopped it (2.9-54.9s per run — the run
+itself was taking minutes). Failure modes were the ones already
+documented above: empty first-round plans (S1 #2, S2 #1 called NO tools
+at all and abstained), and "I wasn't able to compose a reliable answer
+from the evidence I found" — the compose-JSON parse failure — on S2, S3
+and even the trivial `list_accounts` case. The one run that did answer
+(S1 #1, 18.1s) missed the secret-rotation half of the answer.
+
+**Caveat on that A/B, stated plainly**: it is not a clean model-only
+comparison. Both arms ran the NEW prompts (single-line JSON, 35-word cap,
+shortest-substring claims), so some of deepseek's compose failures may be
+that model reacting badly to the tightened output format rather than a
+pre-existing weakness — though the empty-plan and compose-parse bugs were
+both documented against it BEFORE any of this work. The defensible claim
+is narrow and sufficient: **the current model+prompt combination is
+accurate on this eval and the old one is not**, so the latency work did
+not trade accuracy away.
+
+**What this does NOT prove**: the corpus is a fixture, so these numbers
+measure the loop's behaviour on known-answer questions, not open-domain
+accuracy. Tool selection is stable across the 40 runs here; it is not
+guaranteed for question shapes nobody has written a case for. Add a case
+when a new failure mode shows up — that's what the file is for.
+
+### Fix — turn latency: 39.2s -> 2.4s median (LLM was 97% of it)
+
+The trace panel above immediately paid for itself: it showed a real S2
+turn as **39.2s total = 2.4s of tools + 38.0s of LLM**, with a single
+compose call costing 27.4s. The user asked to get the whole turn under
+3s. Everything below was measured, not assumed — the bench used the
+agent's OWN plan/compose prompts against a real 22-item evidence set.
+
+**1. Model (the big one).** Measured per-turn LLM time (plan + compose):
+
+| model | plan+compose | JSON |
+|---|---|---|
+| `deepseek/deepseek-v4-flash-0731` (was) | 11.3s / 16.6s | 1 of 2 runs failed to parse |
+| `openai/gpt-oss-120b` | 16.8s / 18.3s | both failed |
+| `google/gemini-3.7-flash` | 6.1s / 7.6s | compose failed both |
+| `anthropic/claude-haiku-4.5` | 4.6s / 6.1s | both failed (hit token cap) |
+| `google/gemini-3.1-flash-lite` | 3.7s / 9.7s | ok, unstable |
+| **`google/gemini-3.5-flash-lite`** | **2.43s / 2.49s** | **clean both** |
+
+`openrouter_chat_model` is now `google/gemini-3.5-flash-lite`. **Do not
+swap it without re-running the same measurement** — vendor benchmarks
+don't predict this; deepseek was chosen originally for exactly the same
+"it's a flash model" reasoning and was the slowest thing tested.
+(Vision still routes to `google/gemini-3.7-flash`, unchanged.)
+
+**2. Dropped the second planner round when round 1 found evidence**
+(`loop.py`). It cost a full LLM round-trip (~1s) on the critical path and
+returned "no further tools needed" nearly every time. Round 2 still runs
+when round 1 came back empty — the case it actually exists for. Emits a
+`plan.skipped` trace event so the panel shows it wasn't silently lost.
+
+**3. Output tokens, not prompt size, are the latency.** Measured: a 13%
+smaller plan prompt changed nothing (770ms either way), but a
+pretty-printed plan cost 1421ms vs 770ms compact, and compose at 257
+output tokens cost 1468ms vs 814ms at 91. So:
+- both prompts now demand single-line JSON, no indentation;
+- the voice answer cap dropped 60 -> 35 words (a latency rule as much as
+  a style one — and better for a live call anyway);
+- `claims[].text` asks for the SHORTEST verbatim substring rather than
+  the whole sentence, halving the duplicated text in the output. Still a
+  real substring, so `verifier.py`'s strip-the-uncited-claim logic works
+  unchanged (and more surgically);
+- `max_output_tokens` 800 -> 400 (plan), 1500 -> 700 (compose).
+
+**4. Compose evidence capped at 6 items** (`COMPOSE_EVIDENCE_LIMIT`),
+selected **round-robin across tools** via `_select_compose_evidence()`,
+not by slicing the flat list. A plain slice would hand the whole budget
+to whichever tool ran first and could drop the second tool's best item —
+which for S2 is the one Slack message the entire answer depends on. NOT
+a snippet-length cut: truncating inside a snippet is what silently hid
+the S3 retry paragraph once before.
+
+**Measured after (12 runs, 4 questions, live stack):**
+
+```
+min 1864ms   median 2375ms   p90 2976ms   max 3538ms   under 3s: 10/12
+```
+
+All 12 returned `confidence: high` or a correct clean abstention; the 4
+agent-loop pytest tests still pass; S1 (Northwind 401s), S2 (Bangalore
+partner rate, still citing the Slack thread), S3 (3 retries) and the
+off-topic abstention were each re-verified end to end.
+
+**Honest caveats.** (a) Both >3s runs were plan-call jitter upstream
+(1.8-2.2s vs a 0.8-1.0s norm), not our code — OpenRouter latency variance
+is still the dominant risk, as it was for deepseek. (b) These totals
+include ~0-0.5s of tool time because our tools are fast (`get_account` is
+a cached JSON read; `search_code` is ~0.4s). **If a deployment's tools
+really cost 2-2.5s, the floor is ~2.0s of LLM + that, i.e. ~4-4.5s — the
+under-3s result depends on sub-second tools, not just on the model.**
+(c) The remaining floor is two sequential LLM calls (~0.8s plan + ~1.0s
+compose); getting materially below that needs a structural change, e.g.
+streaming compose into TTS so time-to-first-audio beats time-to-full-
+answer, which the verify step currently forbids (it needs the complete
+composed JSON before anything may be spoken).
+
 ### Feature — live pipeline trace ("Advanced" panel beside the captions)
 
 The user asked to see latency in real time, which tool is being called

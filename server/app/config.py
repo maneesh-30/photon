@@ -59,8 +59,27 @@ class Settings(BaseSettings):
     # web console query streaming) AND vision (screen-frame analysis). See
     # note above for why both live here instead of on Gemini directly.
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
-    openrouter_chat_model: str = "deepseek/deepseek-v4-flash-0731"
-    openrouter_vision_model: str = "google/gemini-3.7-flash"
+    # Latency, measured with the agent's own plan/compose prompts against a
+    # real 22-item evidence set (not vendor benchmarks): deepseek-v4-flash
+    # 11.3-16.6s per turn of LLM time, gemini-3.7-flash 6.1-7.6s,
+    # gemini-3.1-flash-lite 3.7-9.7s (unstable), gpt-oss-120b 16.8s+,
+    # claude-haiku-4.5 4.6-6.1s -> gemini-3.5-flash-lite 2.43-2.49s with
+    # clean JSON on every run. That is the whole reason this is the text
+    # model; do not swap it without re-running the same measurement (the
+    # bench lives in git history / CLAUDE.md).
+    openrouter_chat_model: str = "google/gemini-3.5-flash-lite"
+    # Measured on a real screen frame with known text (the bench scores
+    # whether the description still READS the screen, not just speed):
+    # gemini-3.7-flash 3.55-3.78s, gemini-3.1-flash-lite 1.27-1.57s,
+    # gemini-3.5-flash-lite 1.03-1.96s — all 3/3 on the strings that had to
+    # survive. Same model as the text path now, ~3.4x faster than before.
+    #
+    # Also measured, and deliberately NOT changed: shrinking the frame does
+    # not help (768px was no faster; 512px was no faster AND dropped an
+    # on-screen string), and a terser prompt with a 120-token cap was no
+    # faster than the careful 300-token one — so the frame stays at 1024px
+    # and the prompt keeps its "do not guess outside the frame" wording.
+    openrouter_vision_model: str = "google/gemini-3.5-flash-lite"
 
     # Voyage AI (embeddings)
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")

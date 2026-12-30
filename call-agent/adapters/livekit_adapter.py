@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import time
 
 import structlog
@@ -23,6 +24,19 @@ from livekit.plugins import deepgram, silero
 from adapters.base import SessionCallbacks
 
 log = structlog.get_logger()
+
+# Which STT/TTS vendor to use. Deepgram stays the default so nothing about
+# an existing setup changes; VOICE_STACK=sarvam swaps in Sarvam's Indic
+# models (bulbul TTS / saaras STT), which is the only way this agent can
+# speak Telugu, Tamil or Hindi at all — deepgram's aura-2-thalia-en is
+# English-only.
+VOICE_STACK = os.environ.get("VOICE_STACK", "deepgram").strip().lower()
+SARVAM_TTS_MODEL = os.environ.get("SARVAM_TTS_MODEL", "bulbul:v3")
+SARVAM_TTS_SPEAKER = os.environ.get("SARVAM_TTS_SPEAKER") or None
+# saaras:v3 with language="unknown" auto-detects the spoken language, which
+# is what makes one agent handle four of them without being told first.
+SARVAM_STT_MODEL = os.environ.get("SARVAM_STT_MODEL", "saaras:v3")
+SARVAM_STT_LANGUAGE = os.environ.get("SARVAM_STT_LANGUAGE", "unknown")
 
 ANNOUNCEMENT = (
     "Hi, I'm Meridian's support agent. I'm listening and taking notes — "
@@ -63,18 +77,52 @@ class LiveKitAdapter:
         self._callbacks = callbacks
         self._session: agents.AgentSession | None = None
         self._screen_task: asyncio.Task | None = None
+        self._tts = None
+        self._tts_language: str | None = None
+
+    def _build_stt(self):
+        if VOICE_STACK == "sarvam":
+            from livekit.plugins import sarvam
+
+            log.info("livekit_adapter.stt", vendor="sarvam", model=SARVAM_STT_MODEL,
+                     language=SARVAM_STT_LANGUAGE)
+            return sarvam.STT(model=SARVAM_STT_MODEL, language=SARVAM_STT_LANGUAGE, mode="transcribe")
+        log.info("livekit_adapter.stt", vendor="deepgram", model="nova-3")
+        return deepgram.STT(model="nova-3")
+
+    def _build_tts(self):
+        if VOICE_STACK == "sarvam":
+            from livekit.plugins import sarvam
+
+            log.info("livekit_adapter.tts", vendor="sarvam", model=SARVAM_TTS_MODEL,
+                     speaker=SARVAM_TTS_SPEAKER)
+            kwargs = {"model": SARVAM_TTS_MODEL, "target_language_code": "en-IN"}
+            if SARVAM_TTS_SPEAKER:
+                kwargs["speaker"] = SARVAM_TTS_SPEAKER
+            return sarvam.TTS(**kwargs)
+        log.info("livekit_adapter.tts", vendor="deepgram", model="aura-2-thalia-en")
+        return deepgram.TTS(model="aura-2-thalia-en")
 
     async def start(self) -> None:
         await self._ctx.connect()
 
+        self._tts = self._build_tts()
         self._session = agents.AgentSession(
-            stt=deepgram.STT(model="nova-3"),
-            tts=deepgram.TTS(model="aura-2-thalia-en"),
+            stt=self._build_stt(),
+            tts=self._tts,
             vad=silero.VAD.load(),
         )
         agent = _InterceptAgent(self._callbacks, speaker_id=self._local_speaker_id())
 
         self._ctx.room.on("track_subscribed", self._on_track_subscribed)
+        # `track_subscribed` only fires for tracks that arrive AFTER this
+        # handler is attached — and ctx.connect() above has already run, so
+        # a participant who was ALREADY sharing their screen when the agent
+        # joined would never produce a single frame. That is the common
+        # case whenever the worker restarts or the agent is re-dispatched
+        # into a call that is already in progress, so sweep for existing
+        # screen-share tracks explicitly.
+        self._attach_existing_screenshare()
 
         await self._session.start(
             agent=agent,
@@ -85,6 +133,27 @@ class LiveKitAdapter:
 
     def _local_speaker_id(self) -> str:
         return self._ctx.room.local_participant.identity or "unknown"
+
+    def _attach_existing_screenshare(self) -> None:
+        for participant in self._ctx.room.remote_participants.values():
+            for publication in participant.track_publications.values():
+                if (
+                    publication.source == rtc.TrackSource.SOURCE_SCREENSHARE
+                    and publication.subscribed
+                    and publication.track is not None
+                ):
+                    log.info(
+                        "livekit_adapter.screen_share_already_active",
+                        participant=participant.identity,
+                    )
+                    self._start_screen_pump(publication.track)
+
+    def _start_screen_pump(self, track: rtc.Track) -> None:
+        # Replacing a live task would leak the old one; stop it first. This
+        # happens when a customer stops and restarts sharing mid-call.
+        if self._screen_task and not self._screen_task.done():
+            self._screen_task.cancel()
+        self._screen_task = asyncio.create_task(self._pump_screen_frames(track))
 
     def _on_track_subscribed(
         self,
@@ -97,7 +166,7 @@ class LiveKitAdapter:
         if publication.source != rtc.TrackSource.SOURCE_SCREENSHARE:
             return  # never feed the camera track in here — see module docstring
         log.info("livekit_adapter.screen_share_subscribed", participant=participant.identity)
-        self._screen_task = asyncio.create_task(self._pump_screen_frames(track))
+        self._start_screen_pump(track)
 
     async def _pump_screen_frames(self, track: rtc.Track) -> None:
         try:
@@ -106,9 +175,20 @@ class LiveKitAdapter:
             log.warning("livekit_adapter.pillow_missing_skipping_frames")
             return
 
-        stream = rtc.VideoStream.from_track(track, format=rtc.VideoBufferType.RGBA)
+        # NOTE the keyword: from_track() is keyword-ONLY in livekit rtc.
+        # Passing the track positionally raises TypeError — and because
+        # this used to sit outside the try/except below, inside a task
+        # nobody awaits, that exception vanished completely: the
+        # screen_share_subscribed log line appeared, zero frames arrived,
+        # and no error was ever printed. Caught only by testing the real
+        # signature. Everything from here down is inside the try for that
+        # reason: a pump that dies must say so.
         last_sent = 0.0
+        stream = None
         try:
+            stream = rtc.VideoStream.from_track(track=track, format=rtc.VideoBufferType.RGBA)
+            log.info("livekit_adapter.screen_pump_started")
+            frames_seen = 0
             async for event in stream:
                 frame = event.frame
                 interval = (
@@ -126,26 +206,53 @@ class LiveKitAdapter:
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=70)
                 await self._callbacks.on_frame(buf.getvalue(), "screen")
+                frames_seen += 1
+                if frames_seen == 1 or frames_seen % 30 == 0:
+                    # Silence used to be indistinguishable from "working
+                    # fine, nobody asked a visual question yet".
+                    log.info("livekit_adapter.screen_frames_flowing", frames=frames_seen,
+                             size_bytes=len(buf.getvalue()))
         except Exception as exc:  # noqa: BLE001 - a frame-pump failure must not take the call down
-            log.error("livekit_adapter.screen_pump_error", error=str(exc))
+            log.error("livekit_adapter.screen_pump_error", error=type(exc).__name__ + ": " + str(exc))
         finally:
-            await stream.aclose()
+            if stream is not None:
+                await stream.aclose()
 
     # ── TransportAdapter ─────────────────────────────────────────────────
 
-    async def speak(self, text: str) -> None:
+    async def speak(self, text: str, language: str | None = None) -> None:
         if not self._session:
             log.warning("livekit_adapter.speak_before_start", text=text)
             return
+        self._retarget_tts(language)
         self._session.say(text)
+
+    def _retarget_tts(self, language: str | None) -> None:
+        """Point the TTS at the caller's language before speaking.
+
+        Sarvam's plugin exposes update_options(), so one AgentSession can
+        switch language per turn — no need to tear down and rebuild the
+        session when a caller switches from Hindi to English mid-call.
+        Deepgram's aura-2-thalia-en has no such knob (it is English-only),
+        so this is a no-op there rather than an error: the answer still
+        gets spoken, just in an English voice.
+        """
+        if not language or language == self._tts_language or VOICE_STACK != "sarvam":
+            return
+        try:
+            self._tts.update_options(target_language_code=language)
+            self._tts_language = language
+            log.info("livekit_adapter.tts_language_switched", language=language)
+        except Exception as exc:  # noqa: BLE001 - never lose the answer over a voice setting
+            log.warning("livekit_adapter.tts_language_switch_failed", language=language, error=str(exc))
 
     async def cancel_speech(self) -> None:
         if not self._session:
             return
         self._session.interrupt()
 
-    async def announce(self, text: str) -> None:
-        await self.speak(text)
+    async def announce(self, text: str, language: str | None = None) -> None:
+        await self.speak(text, language)
 
     async def publish_event(self, event: dict) -> None:
         """Broadcast one trace event to every participant over LiveKit's

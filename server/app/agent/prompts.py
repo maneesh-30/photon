@@ -7,6 +7,24 @@ from __future__ import annotations
 from app.seed.loader import load_accounts
 from app.tools.registry import TOOL_SCHEMAS
 
+# The languages the voice stack can actually speak (Sarvam bulbul). The
+# agent may be asked in any of them; the answer must come back in the same
+# one. Kept here rather than imported from call-agent — the brain-api never
+# imports anything from the transport side (CLAUDE.md Section 5).
+LANGUAGE_NAMES = {
+    "en-IN": "English",
+    "hi-IN": "Hindi",
+    "te-IN": "Telugu",
+    "ta-IN": "Tamil",
+    "bn-IN": "Bengali",
+    "kn-IN": "Kannada",
+    "ml-IN": "Malayalam",
+    "mr-IN": "Marathi",
+    "gu-IN": "Gujarati",
+    "pa-IN": "Punjabi",
+    "od-IN": "Odia",
+}
+
 SYSTEM_RULES = """You are Photon, Meridian's support agent, currently on a live call. Meridian \
 is a B2B booking/scheduling SaaS. You answer questions by calling tools that search real \
 code, docs, tickets, Slack history, and live customer account state. You have NO knowledge \
@@ -22,7 +40,10 @@ answer, say so specifically: name what you don't have and what you'd need. Never
 timestamp. Only use evidence ids and locators exactly as returned by a tool call.
 
 Voice rules (this may be spoken aloud on a live call):
-- Keep answers under 60 words unless asked to elaborate.
+- Keep answers under 35 words unless asked to elaborate. This is a latency rule as much as a \
+style one: output tokens are wall-clock time on a live call (measured on this model: a \
+257-token answer took 1468ms, a 91-token one 814ms), and nobody wants a paragraph read at \
+them mid-conversation.
 - Lead with the finding, not the method — don't narrate which tools you called.
 - Never read a file path or line number aloud; it's shown on screen instead.
 - Offer more detail rather than dumping everything you found.
@@ -64,7 +85,10 @@ For any tool that takes a repo_id: you don't know the real repo id, so omit it e
 it's filled in automatically. Do not guess a value like "meridian"; an omitted repo_id is \
 filled in correctly, a guessed one silently returns no results.
 
-Respond with ONLY a JSON object, no markdown fences, no commentary:
+Respond with ONLY a JSON object, no markdown fences, no commentary. Emit it as a single \
+line with no indentation or newlines — pretty-printed JSON costs output tokens, and output \
+tokens are wall-clock latency on a live call (measured: the same plan took 1421ms \
+pretty-printed vs 770ms compact):
 {{"calls": [{{"tool": "<tool_name>", "args": {{...}}}}, ...]}}
 """
 
@@ -77,10 +101,11 @@ Evidence gathered this turn (id, source_type, locator, snippet):
 {evidence_block}
 
 Compose your answer now, following the rules above exactly. Respond with ONLY a JSON object, \
-no markdown fences:
+no markdown fences, as a single line with no indentation or newlines (output tokens are \
+wall-clock latency on a live call):
 {{
   "answer": "<your spoken answer, with inline [ev_xxx] markers on every factual claim>",
-  "claims": [{{"text": "<the exact claim sentence, verbatim from your answer>", "evidence_ids": ["ev_xxx"]}}],
+  "claims": [{{"text": "<the SHORTEST verbatim substring of your answer that carries this claim — it must appear in the answer character-for-character>", "evidence_ids": ["ev_xxx"]}}],
   "abstained": <true|false>,
   "escalation": "<short suggestion of who/what to route this to, or null>"
 }}
@@ -130,7 +155,26 @@ def _format_evidence(evidence: list[dict]) -> str:
     return "\n".join(f"[{e['id']}] ({e['source_type']}) {e['locator']}: {e['snippet']}" for e in evidence)
 
 
-def build_plan_prompt(question: str, context: str, screen_context: str | None, is_first_round: bool = True) -> str:
+_PLAN_LANGUAGE_HINT = """
+The customer asked in {language_name}. Do this in order:
+1. Translate their question into English in your head, FIRST, before choosing anything.
+2. Then apply the tool-matching rules above to that ENGLISH question, exactly as if they had \
+typed it in English. A "why / for what reason / కారణం / ஏன் / क्यों" question is a why-question \
+in any language, and takes search_code + explain_why — not an account lookup.
+3. Write EVERY tool argument (queries, symbols, file paths) in English. The code, docs, Slack \
+and account names are all English; a Telugu or Tamil search string matches nothing.
+
+Never fall back to a generic account lookup just because the wording is unfamiliar.
+"""
+
+
+def build_plan_prompt(
+    question: str,
+    context: str,
+    screen_context: str | None,
+    is_first_round: bool = True,
+    language: str | None = None,
+) -> str:
     screen_block = f"Screen context (customer is sharing their screen): {screen_context}\n" if screen_context else ""
     context_block = f"{context}\n" if context else ""
     # Measured directly: at temperature=0.0 this planner (deepseek-v4-flash)
@@ -148,6 +192,13 @@ def build_plan_prompt(question: str, context: str, screen_context: str | None, i
         if is_first_round
         else ""
     )
+    if language and language != "en-IN":
+        # Measured: without this, the Tamil version of the Bangalore
+        # pricing question planned get_account instead of
+        # search_code + explain_why, and answered "Bangalore is your home
+        # city" — grounded in real evidence, but the wrong evidence.
+        nudge += _PLAN_LANGUAGE_HINT.format(language_name=LANGUAGE_NAMES.get(language, language))
+
     return _PLAN_PROMPT.format(
         system_rules=SYSTEM_RULES,
         tool_schemas=_format_schemas(),
@@ -159,16 +210,40 @@ def build_plan_prompt(question: str, context: str, screen_context: str | None, i
     )
 
 
-def build_compose_prompt(question: str, evidence: list[dict]) -> str:
+_LANGUAGE_BLOCK = """
+LANGUAGE — this overrides the language of everything below:
+Write "answer" and every claim's "text" entirely in {language_name}. The customer spoke \
+{language_name}, so they must be answered in it.
+
+The evidence above is written in English. Translate its MEANING into {language_name}; do not \
+quote it in English and do not apologise for translating.
+
+Two things are NOT translated and must be copied exactly, character for character:
+- every [ev_xxx] marker (they are identifiers, not words — altering one breaks the citation)
+- product, company, account and code identifiers (Meridian, Northwind, webhook, 401, \
+app/pricing.py)
+
+Each claim's "text" must still be a verbatim substring of your {language_name} answer.
+"""
+
+
+def build_compose_prompt(question: str, evidence: list[dict], language: str | None = None) -> str:
     # No separate screen_context here on purpose: a screen-frame description
     # is folded into `evidence` as a citable ("screen" source_type) item by
     # app.agent.loop, exactly like a tool result. Passing it a second time
     # as free-floating "context" would invite the model to treat it as
     # something it doesn't need to cite — same "no uncited claim" rule
     # applies to what's on screen as to everything else.
-    return _COMPOSE_PROMPT.format(
+    prompt = _COMPOSE_PROMPT.format(
         system_rules=SYSTEM_RULES,
         question=question,
         screen_context_block="",
         evidence_block=_format_evidence(evidence),
     )
+    # Appended AFTER the examples (which are English) rather than injected
+    # into SYSTEM_RULES, so it is the last and most specific instruction the
+    # model reads — the few-shot examples would otherwise pull the answer
+    # back into English.
+    if language and language != "en-IN":
+        prompt += _LANGUAGE_BLOCK.format(language_name=LANGUAGE_NAMES.get(language, language))
+    return prompt
