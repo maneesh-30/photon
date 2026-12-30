@@ -40,10 +40,25 @@ before calling any account-scoped tool):
 {context_block}
 Question: {question}
 {screen_context_block}
+{first_round_nudge}
+Decide which tools to call next to gather evidence for this question. Call ONLY the tools \
+you actually need — most questions need exactly 1, occasionally 2. Do not call a tool "just \
+in case" or to be thorough; each call costs real time and money, and irrelevant evidence \
+makes your final answer worse, not better. 4 is a hard ceiling for this round, not a target.
 
-Decide which tools to call next to gather evidence for this question. Call at most 4 tools \
-this round. If a previous round's results already give you enough evidence to answer, or if \
-no further tool calls could plausibly help, return an empty "calls" list.
+Match the tool to the question specifically:
+- A question about a customer/account by name or id -> get_account / get_account_logs, not \
+search_code or search_docs.
+- A "why does this code/behavior exist" question -> call BOTH search_code AND explain_why \
+together, not explain_why alone. explain_why has to guess which piece of code you mean from \
+your query text, and if it guesses wrong (e.g. locks onto a base-fare table instead of a \
+partner-rate override) it will confidently explain the WRONG thing. search_code alongside it \
+surfaces the actual matching code as a second, independent check.
+- A generic "what is this product" / "tell me about X" question -> ONE search_docs call is \
+usually enough. Do not also call list_accounts, get_incidents, search_tickets, and search_slack \
+"to be safe" — that's wasted latency for evidence the question never asked for.
+- If a previous round's results already give you enough evidence to answer, or no further \
+call could plausibly help, return an empty "calls" list.
 
 For any tool that takes a repo_id: you don't know the real repo id, so omit it entirely — \
 it's filled in automatically. Do not guess a value like "meridian"; an omitted repo_id is \
@@ -115,9 +130,24 @@ def _format_evidence(evidence: list[dict]) -> str:
     return "\n".join(f"[{e['id']}] ({e['source_type']}) {e['locator']}: {e['snippet']}" for e in evidence)
 
 
-def build_plan_prompt(question: str, context: str, screen_context: str | None) -> str:
+def build_plan_prompt(question: str, context: str, screen_context: str | None, is_first_round: bool = True) -> str:
     screen_block = f"Screen context (customer is sharing their screen): {screen_context}\n" if screen_context else ""
     context_block = f"{context}\n" if context else ""
+    # Measured directly: at temperature=0.0 this planner (deepseek-v4-flash)
+    # returns an empty "calls": [] on the first round ~60% of the time even
+    # for clearly-answerable questions — raising temperature made it WORSE
+    # (5/5 empty at 0.3 vs 3/5 at 0.0 in the same test), so this isn't a
+    # sampling problem, it's the prompt not being directive enough on round
+    # 1. This line alone took empty-plan rate to 0/5 in testing. Only shown
+    # on the first round — round 2 legitimately returns empty to end the
+    # loop once enough evidence exists, and this line would fight that.
+    nudge = (
+        "This is your first chance to gather evidence — you have nothing yet. Call at least "
+        "one tool now unless the question is truly unanswerable by any tool (e.g. pure small "
+        "talk with no product/account/code angle at all).\n"
+        if is_first_round
+        else ""
+    )
     return _PLAN_PROMPT.format(
         system_rules=SYSTEM_RULES,
         tool_schemas=_format_schemas(),
@@ -125,14 +155,20 @@ def build_plan_prompt(question: str, context: str, screen_context: str | None) -
         context_block=context_block,
         question=question,
         screen_context_block=screen_block,
+        first_round_nudge=nudge,
     )
 
 
-def build_compose_prompt(question: str, evidence: list[dict], screen_context: str | None) -> str:
-    screen_block = f"Screen context (customer is sharing their screen): {screen_context}\n" if screen_context else ""
+def build_compose_prompt(question: str, evidence: list[dict]) -> str:
+    # No separate screen_context here on purpose: a screen-frame description
+    # is folded into `evidence` as a citable ("screen" source_type) item by
+    # app.agent.loop, exactly like a tool result. Passing it a second time
+    # as free-floating "context" would invite the model to treat it as
+    # something it doesn't need to cite — same "no uncited claim" rule
+    # applies to what's on screen as to everything else.
     return _COMPOSE_PROMPT.format(
         system_rules=SYSTEM_RULES,
         question=question,
-        screen_context_block=screen_block,
+        screen_context_block="",
         evidence_block=_format_evidence(evidence),
     )

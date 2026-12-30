@@ -1,9 +1,11 @@
 # Photon — Company Brain + Live Call Support Agent
 
 Layout note: this repo uses `client/` (frontend, was `apps/console` in the
-original plan) and `server/` (backend, was `services/brain-api`). All plan
-references to `services/brain-api` mean `server/`; all references to
-`apps/console` mean `client/`.
+original plan), `server/` (backend, was `services/brain-api`), and
+`call-agent/` (was `services/call-agent/`). All plan references to
+`services/brain-api` mean `server/`; `apps/console` means `client/`;
+`services/call-agent` means `call-agent/`. `apps/call` (the join page)
+lives at `client/app/call/`.
 
 ## LLM providers — text vs vision split (resolved the Gemini quota blocker)
 
@@ -36,10 +38,517 @@ dedicated OpenRouter tier or a different model, not more retry tuning.
 
 ## Current phase
 
-**Phase 3 — Agent loop.** Phase 0 (environment) is complete except for the
-manual two-person LiveKit transport test (not a blocker for Phase 1/2/3
-work). Phase 1 (seed corpus) and Phase 2 (tool layer) are complete — see
-their sections below. Phase 3 status below.
+**Phase 5 — Evidence panel.** Phase 0 (environment) is complete — the
+manual two-person LiveKit test from its checklist is superseded by the
+Phase 4 live verification (worker joined a real room, real Deepgram
+STT/TTS). Phases 1-4 are complete — see their sections below. Phase 5
+status below.
+
+### Phase 5 — evidence panel (done)
+
+The plan's Section 11 says to adapt `QueryPanel.tsx`/`CodeViewer.tsx` from
+`apps/console` — but per the Phase 0 scoping decision, this repo's
+`client/` was never seeded with YASML's original frontend (no `apps/console`
+equivalent exists here), so this was built fresh, integrated directly into
+`client/app/call/page.tsx` rather than ported from a component that
+doesn't exist in this repo.
+
+**The real gap this phase had to close first**: `POST /api/agent/ask`'s
+Section 4 answer contract only carries `claims[].evidence_ids` and
+`tool_trace` (tool/args/ms) — the actual evidence items (locator, snippet,
+score) aren't in the response at all once composition discards the raw
+tool results. Without them there's nothing for a panel to render. Fixed
+in `server/app/agent/loop.py`: each `tool_trace` entry now also carries
+its own `evidence: [...]` array — enriches an existing key rather than
+adding a new top-level one, so the fixed 6-key answer contract is intact.
+
+- `client/lib/evidence.ts` — shared types + `buildEvidenceMap()` (flattens
+  every tool_trace entry's evidence into one `ev_id -> Evidence` lookup —
+  the only place a citation chip's data comes from) + `findProvenanceChain()`
+  (pulls `explain_why`'s evidence array as-is, since `provenance.py`
+  already builds it in exact hop order: code → commit → pr → slack...).
+- `client/app/call/EvidencePanel.tsx` — renders each turn's answer with
+  `[ev_xxx]` markers replaced by clickable source-type-icon chips
+  (clicking scrolls to and briefly highlights the matching evidence card,
+  via a ref map + `scrollIntoView`); confidence/abstained/escalation
+  badges; tool-trace pills (`tool · Nms`); the provenance strip (rendered
+  only when an `explain_why` call produced >1 evidence item, connected
+  hop-to-hop with arrows); and the evidence card grid (source icon,
+  locator, snippet, score).
+- `client/app/call/AccountSummary.tsx` — the idle state: calls
+  `POST /api/tools/list_accounts` directly and renders all 3 known
+  accounts as cards. (Simpler than the plan's "account summary for
+  whoever's on the call" — there's no real caller-to-account identity
+  mapping in this build, so it shows all known accounts rather than
+  picking one.)
+- `client/app/call/page.tsx` — restructured to a bounded two-pane layout
+  (call controls left, evidence panel right, each independently
+  scrollable) so the panel doesn't just grow the whole page.
+
+**Live-verified in a real browser** (Chrome via the `claude-in-chrome`
+tools), not just compiled: idle state shows real account data fetched
+live from the brain-api; a submitted question shows a real "thinking…"
+state; a real S2 question ("why does pricing have a special case for
+Bangalore?") first hit the already-documented DeepSeek compose-JSON-parse
+flakiness (correctly rendered as `confidence: low` / `abstained` with 20
+real evidence cards, not a UI crash), then on retry produced a fully
+grounded high-confidence answer with a working `code → commit` provenance
+strip and real evidence cards pulled straight from the corpus (actual
+Slack messages from Dev Sharma/Priya Nair/Alex Rao in `#pricing`, correct
+locators/scores). Multi-turn stacking (asking a second question) also
+confirmed working.
+
+**Known gap, honestly**: this evidence panel only reflects the
+text-input path. The voice path (`call-agent/orchestrator.py`) gets the
+same `AgentAnswer` from the brain-api and speaks it via TTS, but doesn't
+yet broadcast the structured result back into the room for the browser to
+render — building that (LiveKit data-channel publish from the adapter,
+`TransportAdapter` doesn't currently have a 4th method for it) is real
+additional plumbing beyond "evidence panel" itself, and the plan's own
+cut order ranks tight voice/UI sync low ("tool trace pills, live — nice,
+not load-bearing"). Noting it here rather than silently leaving the
+question unaddressed.
+
+### Feature — live pipeline trace ("Advanced" panel beside the captions)
+
+The user asked to see latency in real time, which tool is being called
+internally, and the whole flow — in an advanced panel beside the
+captions. The blocker: `answer_question()` only ever returned its
+finished `tool_trace` at the end, so nothing at all was observable
+*during* a turn (and turns run tens of seconds — see the DeepSeek latency
+notes above). Every layer needed a way to report progress as it happened.
+
+**Server — `server/app/agent/events.py` (new)**: `TurnTracer` stamps each
+event with `t` (ms since turn start) and `seq`, and forwards it to a
+plain callable sink. Deliberately a callable, not a queue/stream/socket:
+`app/agent/` must stay transport-free (Section 5), so the loop never
+learns who is listening. A tracer with no sink is a no-op, and a sink
+that raises is caught — tracing can never break the turn it traces.
+
+- `app/agent/loop.py` — `answer_question(..., on_event=None)`. Emits
+  `turn.start`, `vision.start/done`, `plan.start/retry/done` (per round,
+  with the chosen tools), `tool.start`/`tool.done` (per call, with ms /
+  status / evidence count), `evidence.gathered`, `compose.start/done`
+  (incl. `parsed:false` for the known DeepSeek JSON flakiness),
+  `verify.done` (claims in vs kept), `turn.done`. `tool.start` fires
+  BEFORE the await, so a tool shows as running for the whole time it
+  actually runs. The answer is byte-for-byte identical with or without a
+  sink.
+- `app/routers/agent.py` — `POST /api/agent/ask/stream`, SSE. Distinct
+  from the pre-existing `/ask?stream=true`, which runs the entire turn
+  first and only then chunks the finished answer word by word — useless
+  for latency, since nothing is sent until everything is over. A
+  disconnecting client cancels the turn task rather than orphaning it.
+
+**call-agent — the transport contract widened to 4 methods**: `speak` is
+the answer for the human's ear; `publish_event` is everything *about* the
+answer that belongs on a screen. `adapters/base.py` documents it as
+optional-by-degradation (a platform with no data channel no-ops it and
+loses only the panel). `livekit_adapter.py` implements it via
+`publish_data(..., reliable=True, topic="photon.trace")`.
+`orchestrator.py` now consumes `/ask/stream` instead of `/ask` and
+republishes every event into the room, tagged `source: "voice"` and a
+`turn_id`. **This closes the Phase 5 "known gap" above** for trace data
+(the structured answer/evidence still isn't republished — only the
+pipeline events are).
+
+**Client** — one reducer, two feeds:
+- `client/lib/trace.ts` — `applyTraceEvent()` folds flat events into
+  `TurnTrace` {stages, tools, totals, status}. Dedupes by `seq` (a
+  re-delivered data packet would otherwise duplicate a tool row) and
+  marks any still-running stage as failed when the turn ends, so nothing
+  spins forever.
+- `client/app/call/TraceBridge.tsx` — voice feed, filters
+  `RoomEvent.DataReceived` on the `photon.trace` topic.
+- `client/app/call/page.tsx` — the text path now reads the SSE stream
+  (with proper partial-frame buffering) instead of a plain POST, feeding
+  the same reducer; both panels moved OUT of the connected-only branch,
+  since the text fallback works without joining the call.
+- `client/app/call/AdvancedPanel.tsx` — ticking elapsed clock (100ms,
+  frozen on the server's authoritative total once done), a voice/text
+  badge, per-stage rows with tool calls nested under the plan round that
+  chose them, bars scaled to the slowest step *in that turn*, and a
+  totals footer (total / tool ms / llm ms).
+
+**Live-verified in a real browser**, text path end to end: the panel
+showed `Plan · round 1` running, then "chose search_code, explain_why"
+at 8.8s with both tools live in amber "running…", then each completing
+at 1.2s, `Plan · round 2` "no further tools needed" 1.7s, `Evidence
+deduped 9 unique of 10`, `Compose answer` 27.4s, `Verify citations
+4 claim(s) kept` 1ms — footer `total 39.2s · 2 tool calls 2.4s · llm
+38.0s · confidence high`, alongside a correct grounded answer.
+
+**What that immediately exposed** (the point of building it): on a real
+S2 question, tools are 2.4s of a 39.2s turn — **97% of the latency is
+LLM time**, and 27.4s of it is the single compose call. Any future
+latency work belongs there (smaller compose prompt, a faster model, or
+streaming compose), not in tool optimization.
+
+**Not verified live**: the voice half. The events are published over the
+LiveKit data channel, but the running worker was started before these
+changes and its prewarmed process still holds the old modules — **the
+`worker.py dev` process must be restarted for voice turns to emit any
+trace at all.** The user is running the live call tests.
+
+### Change — captions split by speaker (caller vs Photon)
+
+The user asked for the live captions to visibly separate the human from
+the agent. Previously `CaptionsBridge.tsx` threw the attribution away —
+its handler took only `segments` and pushed bare strings, so a human
+question and Photon's spoken answer rendered as identical grey lines in
+one undifferentiated list, and interim segments appended as duplicate
+half-sentences (the old code sliced to the last 8 with no dedup by id).
+
+- `client/lib/captions.ts` (new) — the `Caption` type (id, speaker,
+  display name, isLocal, text, final, at) and `mergeCaption()`, which
+  **upserts by LiveKit's segment id** rather than appending. Interim
+  results arrive repeatedly under the same id with growing text and
+  `final: false`, then once more `final: true` — appending blindly is
+  what made one sentence render as a dozen fragments.
+- `client/app/call/CaptionsBridge.tsx` — the `transcriptionReceived`
+  handler now takes its second arg (`participant?: Participant`) and
+  resolves who spoke: agent if `participant.kind === ParticipantKind.AGENT`
+  (value 4 in `@livekit/protocol`'s `ParticipantInfo_Kind`), if the
+  identity starts with `agent-`, **or if participant is undefined** —
+  the agent's own TTS transcript arrives with no participant attached,
+  so an undefined participant means the agent, not an unknown human.
+  Local participant is labelled "You", other humans by name/identity,
+  the agent as "Photon".
+- `client/app/call/CaptionsPanel.tsx` (new) — chat-style transcript:
+  caller left-aligned in slate with their initial as an avatar, Photon
+  right-aligned in indigo with a "P" avatar, each bubble carrying a name
+  label; non-final segments render dimmed/italic with a pulsing caret so
+  it's visible which line is still being transcribed. Colour legend in
+  the header, autoscrolls to the newest line.
+- `client/app/call/page.tsx` — captions state is now `Caption[]` merged
+  via `mergeCaption`; renders `<CaptionsPanel>` instead of the inline
+  20px-tall grey `<p>` list.
+
+**Verified**: `npx tsc --noEmit` clean, and live in a real browser —
+joined the `photon` room, the worker joined and spoke its announcement,
+which rendered correctly as a right-aligned indigo "Photon" bubble. The
+caller-side (left, slate) rendering was **not** confirmed against real
+STT: the user stopped the live test to run their own, and the synthetic-
+speech harness kept losing the race with LiveKit's `RoomIO`, which binds
+STT to the *first* remote participant that joins — with the browser
+joining first, the fake caller's audio was never transcribed at all.
+Worth knowing independently of this change: **whoever joins the room
+first is the only person the agent listens to.**
+
+### Feature — screen-share vision, actually wired up (was a stub since Phase 4)
+
+The user asked to build this. It was previously a deliberate stub —
+`_wants_visual_context` detected a visual question and set
+`screen_context = "a screen frame was captured but visual analysis isn't
+wired up yet"`, and the compose LLM would honestly say it had no screen
+access. Now real:
+
+- **`server/app/tools/evidence.py`** — added `"screen"` to
+  `VALID_SOURCE_TYPES`. A screen-frame description is folded into the
+  evidence set as a real citable item (`source_type: "screen"`,
+  `locator: "screen:{sha1(image_bytes)[:10]}"` — content-addressed so two
+  different frames never collide), exactly like a tool result. This was
+  a deliberate design choice over passing the description as free-text
+  "context": the same "no uncited claim" rule now applies to what's on
+  screen as to everything else, and it gets a real `[ev_xxx]` chip in the
+  evidence panel.
+- **`server/app/agent/loop.py`** — `answer_question()` gained a
+  `screen_image_bytes` param. If present, calls `describe_screen()` once
+  up front, wraps a successful result as evidence (see above), and skips
+  it entirely on failure — never fabricates a description. Also: the
+  `if not dedup_evidence: abstain` early-return now naturally allows a
+  screen-only answer through if the frame was the only evidence gathered.
+- **`server/app/agent/prompts.py`** — `build_compose_prompt()` dropped
+  its `screen_context` parameter entirely; passing the same description
+  twice (once as free-floating "context", once as citable evidence)
+  risked the compose LLM treating the screen half as not needing
+  citation. It's evidence now, full stop.
+- **`server/app/routers/agent.py`** — `AgentAskRequest` gained
+  `screen_image_base64: Optional[str]`, decoded and passed through.
+- **`call-agent/orchestrator.py`** — `_handle_turn` now base64-encodes
+  `state.latest_screen_frame` and sends it as `screen_image_base64`
+  instead of the old stub string. `VISUAL_HINT_RE` was also broadened —
+  the ORIGINAL pattern missed a real utterance from testing ("check my
+  screen and help me open the search bar?"), matching only "where do i" /
+  "this screen" / "on my screen" style phrasing. Now also matches
+  "check/look at/share/see (my/the) screen", "what's on (my/the) screen",
+  and "help me find/open/see/locate".
+
+**Real blocker hit and resolved while building this**: the obvious choice
+was Gemini's direct API (`gemini_vision_model = gemini-3.7-flash`,
+already configured, unused since Phase 3). Testing it directly hit the
+**exact same free-tier quota wall** as Gemini text generation did in
+Phase 3 — confirmed with `ResourceExhausted` after only a handful of
+test calls (some earlier calls that looked like plain `DeadlineExceeded`
+timeouts were very likely the same quota problem manifesting as a hang
+rather than a clean rejection). Fixed the same way Phase 3 fixed it:
+moved vision to OpenRouter too. `google/gemini-3.7-flash` is available
+there — same model, verified directly to work (fast, accurate, correctly
+read text out of a test screenshot) — just billed through OpenRouter
+instead of hitting the Gemini API's free tier. `app/core/llm/
+gemini_vision.py` was deleted; `app/core/llm/vision.py` replaces it,
+calling the new `sync_chat_vision()` in `openrouter.py`. `config.py`'s
+`gemini_api_key`/`gemini_chat_model` are now fully unused (kept only
+because the key is already in `.env`) — **do not route anything through
+Gemini's direct API again without a paid tier**, both the text and vision
+models on that key are confirmed to hit the same 20-req/day wall.
+
+**Verified end to end, live, not just unit-level**: `POST /api/agent/ask`
+with a real screenshot correctly described the exact text in it (a
+search box reading "webhook secret rotation"), the planner intelligently
+also called `search_docs` and connected the screen content to real
+Meridian documentation (signing-secret rotation), and the final answer
+cited both the screen evidence and the doc evidence correctly —
+`confidence: high`, not abstained. Then re-tested through
+`orchestrator.py` directly (mock adapter, real frame bytes, real HTTP
+call to the live brain-api) with the exact phrase that had failed before
+("check my screen and help me open the search bar?") — now gets a real,
+helpful, cited answer instead of "I don't have access to your screen."
+
+### Fix — planner over-calling tools, plus a wrong-answer regression from fixing it
+
+The user asked to check tool-calling latency, suspecting the planner was
+calling tools it didn't need. Confirmed directly: a generic "I would like
+to know about Meridian" question was calling `search_docs` AND
+`search_code` AND `list_accounts` AND `get_incidents` — four tools for a
+question that only needed one. Root cause in `app/agent/prompts.py`'s
+plan prompt: "call at most 4 tools this round" is a ceiling with no
+incentive toward economy, so the planner defaulted to "gather everything
+plausible" rather than being selective.
+
+Fixed by rewriting the plan-prompt guidance to explicitly say most
+questions need exactly 1 tool, occasionally 2, with worked examples
+mapping question shape to tool choice (account questions -> account
+tools, generic product questions -> one search_docs call, not four
+tools "to be safe"). Re-verified: the same Meridian question now calls
+just `search_docs`; an account question calls only account-scoped tools.
+
+**Caught a real regression from this fix while re-verifying S2**: with
+the new "call only 1 tool" framing, the Bangalore pricing "why" question
+started calling `explain_why` alone — and got a **wrong answer**:
+"Bangalore isn't a special case — it's one of five launch cities with a
+base fare table," flatly contradicting the actual `PARTNER_CITY_RATES`
+branch verified repeatedly earlier in this build. Cause: `explain_why`
+has to self-locate the relevant code from the query text alone, and
+without `search_code` alongside it as an independent check, it locked
+onto the wrong file (`rate_service.py`'s base-fare table instead of
+`pricing.py`'s partner-rate override) and confidently explained the
+wrong thing. Fixed by special-casing "why does this code/behavior exist"
+questions to call `search_code` + `explain_why` together — re-verified:
+correct, fully-grounded answer, still only 2 tool calls (down from the
+original 4, not regressed back to it).
+
+**Lesson worth keeping in mind**: minimizing tool calls trades off
+against redundant cross-checking. Cutting straight to "1 tool always" is
+unsafe for any question where a single tool can silently mis-locate its
+target — worth watching for the same failure mode in other tools if
+future prompt tightening happens.
+
+### Change — dropped the "Photon" wake word, open mic by explicit request
+
+After the HTTP-client fix above, the user re-tested and reported the
+agent still only responded to the initial greeting, nothing else. The
+actual log line: they said **"Hello. How are you?"** — no wake word.
+`orchestrator.py`'s original design (build plan Phase 4: "explicit
+address, not open mic") only forwarded a turn that literally started with
+"Photon" — that gate was working exactly as designed, it just wasn't
+what they expected in the moment.
+
+The user then explicitly asked to drop the wake word entirely: "dont
+need any wakeup word let it start the communication." Done —
+`orchestrator.on_speech` now forwards every finalized turn to the brain-
+api unconditionally, no gating. `WAKE_WORD_RE` and the wake-word-strip
+logic are removed. The client header text (`client/app/call/page.tsx`)
+updated to match ("no wake word needed" instead of "say Photon").
+
+**Trade-off now in effect, worth knowing**: with no wake word, side
+comments, talking to someone else on the call, or ambient chatter all get
+sent to the agent as if they were real questions. The "abstain over
+guess" rule still applies, so irrelevant chatter should produce a clean
+abstention rather than a fabricated answer (verified: "Hello. How are
+you?" through the open-mic path now correctly returns "I don't have
+evidence for that..." rather than inventing small talk) — but it does
+mean the agent evaluates every utterance, which costs a real API call
+each time and could talk over a live conversation if someone's mid-
+sentence about something unrelated. If that proves noisy in practice,
+reintroducing a lighter-weight local gate (e.g. only calling the brain-api
+for utterances that look like questions) would be the next place to look
+— not done here since it wasn't asked for.
+
+Also fixed while making this change: the still-running-from-the-previous-
+fix-test worker had to be restarted and the agent re-dispatched into the
+live `photon` room via LiveKit's Agent Dispatch API (same situation as
+the previous fix — killing the worker process drops its agent
+participant, and an already-active room doesn't automatically get a new
+one), so the room the user is testing in was continuously fixed forward
+rather than requiring them to leave and rejoin.
+
+### Fix — the worker closed its own HTTP client right after startup
+
+The user reported audio/TTS not working and asked to check the logs.
+Investigated with a rigorous live test (not guessing): synthesized real
+speech with macOS `say -o ... --data-format=LEI16@16000`, published it as
+a fake microphone track into an isolated LiveKit room via `rtc.AudioSource`
++ `rtc.LocalAudioTrack` (paced in real time, not dumped as one blob), and
+watched the worker's own logs.
+
+**What the logs showed**: STT transcribed correctly, wake-word detection
+fired, `orchestrator.speech_finalized` logged the right text — but then
+`orchestrator.brain_api_error error='Cannot send a request, as the client
+has been closed.'`, and the agent spoke its fallback error line instead
+of a real answer. Root cause in `call-agent/worker.py`: `entrypoint()`
+called `await adapter.start()`, which returns as soon as the
+`AgentSession` is up and the announcement has played — it does **not**
+block for the life of the call. Execution fell straight through to the
+`finally` block, which closed the orchestrator's `httpx.AsyncClient`
+while the session kept running in the background. Every real question
+asked any time after startup hit a closed client.
+
+Fixed by blocking `entrypoint()` on `ctx.room`'s `"disconnected"` event
+before falling into `finally`, so the orchestrator (and its HTTP client)
+now lives for the actual duration of the call.
+
+**Re-verified with the identical synthetic-speech method after the fix**:
+same question, this time producing a real, fully-grounded, cited answer —
+"Bangalore has a special case because Meridian has a reseller/referral
+agreement with a partner (BLR Mobility Partners) that gives partner-tier
+accounts a 0.88x commission rate in Bangalore only [ev_80abd768,
+ev_94f68467]. This is a deliberate business decision, not a bug
+[ev_7fa701ec, ev_646abbce]." — confirmed spoken (`conversation_item_added
+{role: assistant, ...}`), not just composed. Took ~80s end to end,
+consistent with the documented DeepSeek latency variance, but completed
+correctly.
+
+**Process note**: while debugging, I killed the running worker to test
+the fix, which also dropped the agent's connection to the `photon` room —
+where a participant named `rishik` (very likely the user testing live)
+was already present. Restarted the worker immediately after: their
+existing browser tab should reconnect on its own via LiveKit's automatic
+reconnection, but flagging this here in case anything looked like it
+glitched mid-session.
+
+### Fix — the join page didn't actually look like a meeting
+
+The user caught a real miss after Phase 5 shipped: `client/app/call/`
+never rendered any video. It attached remote *audio* to a hidden `<div>`
+and called it done — no video tiles, no participant grid, no visible
+screen-share viewer, despite the plan's Section 10 explicitly asking for
+"video tiles". The transport itself was genuinely real LiveKit (verified
+in Phase 4), but the UI read as a chat app with buttons, not a call.
+
+Fixed by adopting `@livekit/components-react` + `@livekit/components-styles`
+(installed, confirmed peer-dep compatible with the already-installed
+`livekit-client@2.22.0`/React 19) instead of hand-rolling tile rendering:
+`<LiveKitRoom serverUrl token connect audio>` wrapping the `<VideoConference>`
+prefab gives real participant tiles, a proper control bar (mic/camera/
+screen-share/chat/leave), and screen-share handling for free. A small
+`CaptionsBridge` component (using `useRoomContext()` inside the
+`LiveKitRoom` tree) forwards STT transcriptions back out to the page so
+captions can sit outside `VideoConference`'s own layout. The evidence
+panel stays a sibling next to it, not inside — matches the plan's "beside
+the video, not inside it."
+
+**Live-verified, not just compiled**: joined as a browser participant —
+got a real named video tile ("TestUser") with mic/camera/share-screen/
+chat/leave controls, confirmed via console logs as a genuine LiveKit
+connection (`connected to Livekit Server ... region: India South`, real
+`connecting -> connected` state transitions, not mocked). Then started
+`call-agent/worker.py` and it joined the same room as a second tile
+(`agent-AJ_...`), with live captions showing real STT transcription of
+actual microphone audio in real time. This is now a genuine two-
+participant meeting view, not a hidden-audio chat page.
+
+### Phase 4 — live call transport (done)
+
+New top-level service, `call-agent/`, with its **own venv** — same reason
+as the CLAUDE.md gotcha above: `livekit-api` force-upgrades `protobuf` and
+would break `server/.venv`'s Gemini/embedding stack if shared. `call-agent/`
+and `server/` only ever talk over plain HTTP (`POST /api/agent/ask`).
+
+- `call-agent/adapters/base.py` — the transport boundary contract: three
+  methods (`speak`/`cancel_speech`/`announce`, implemented by a concrete
+  adapter, called by the orchestrator) and two callbacks (`on_speech`/
+  `on_frame`, implemented by the orchestrator as `SessionCallbacks`,
+  called by the adapter). Split into two Protocols since the plan's single
+  combined code block conflates "implemented by" and "called by" — see
+  the module docstring for why.
+- `call-agent/orchestrator.py` — `Orchestrator` (implements
+  `SessionCallbacks`): explicit wake-word gating (only a turn starting
+  with "Photon" triggers anything — see build plan Phase 4 for why this
+  beats open-mic/turn-detection), rolling transcript, latest-screen-frame
+  buffer (gated on `source == "screen"`, camera frames are dropped),
+  `POST {BRAIN_API_URL}/api/agent/ask` on every addressed turn, hands the
+  answer to `adapter.speak()`. Zero LiveKit imports — verified directly by
+  running it against a `MockAdapter` with no transport in the loop at all
+  (see verification below), same spirit as `server/tests/test_agent_loop.py`.
+- `call-agent/adapters/livekit_adapter.py` — the one `TransportAdapter`
+  implementation. `AgentSession(stt=deepgram.STT(model="nova-3"),
+  tts=deepgram.TTS(model="aura-2-thalia-en"), vad=silero.VAD.load())`, a
+  custom `Agent` subclass whose `on_user_turn_completed` hook forwards
+  every turn to the orchestrator's `on_speech` and always raises
+  `StopResponse()` — LiveKit's own (unconfigured) LLM node never runs;
+  the orchestrator/brain-api is the only thing that ever composes an
+  answer. Screen-share frames are pumped from a dedicated `track_subscribed`
+  handler filtered to `rtc.TrackSource.SOURCE_SCREENSHARE` (never
+  `SOURCE_CAMERA`), throttled to ~1fps speaking / ~0.3fps idle via
+  `session.user_state`, resized/JPEG-encoded via Pillow, capped at 1024px.
+- `call-agent/worker.py` — entrypoint; `python3 worker.py dev` for local
+  testing, `start` for prod. Every API call/method used here
+  (`AgentSession`, `Agent.on_user_turn_completed`, `StopResponse`,
+  `RoomInputOptions`, `rtc.VideoStream.from_track`, `rtc.TrackSource`) was
+  verified against the actually-installed `livekit-agents==1.7.0`'s real
+  signatures via `inspect`, not assumed from training-data familiarity
+  with older SDK versions — this API has moved a lot across majors.
+- `client/app/api/livekit-token/route.ts` — mints a join token
+  server-side (holds `LIVEKIT_API_SECRET`, never sent to the browser).
+- `client/app/call/page.tsx` — the join page: mic/screen-share toggles via
+  `livekit-client` (`setMicrophoneEnabled`/`setScreenShareEnabled`), live
+  captions from `RoomEvent.TranscriptionReceived`, and a text-input
+  fallback that calls `POST /api/agent/ask` directly (bypassing voice
+  entirely) — satisfies the Definition of Done's "text-input fallback
+  works if audio fails" without depending on the call-agent service at all.
+
+**Live-verified, not just written and assumed correct** (this environment
+has no real microphone, so audio content itself can't be tested, but
+everything up to and around that boundary was):
+1. `python3 worker.py dev` registered with LiveKit Cloud for real —
+   `"registered worker" {"id": "AW_...", "url": "wss://photon-
+   ter1p8y0.livekit.cloud", "region": "India South"}`.
+2. A real second participant (a throwaway script using `livekit.rtc.Room`,
+   playing the human) joined a real room and the worker was dispatched,
+   joined as `agent-AJ_...`, and ran `entrypoint()` end to end with no
+   errors.
+3. Real Deepgram STT and TTS WebSocket connections were established
+   (visible in the worker's own debug log).
+4. `announce()` actually spoke: the log shows `conversation_item_added
+   {role: assistant, text: "Hi, I'm Meridian's support agent..."}` —
+   confirms `adapter.speak()` -> `session.say()` -> real TTS synthesis
+   worked, not just that the call didn't throw.
+5. Clean shutdown on participant disconnect, confirmed in the log.
+6. `orchestrator.py` run standalone against a `MockAdapter` (no LiveKit
+   object anywhere in the process): unaddressed speech correctly ignored,
+   interim (non-final) speech correctly ignored, camera frames correctly
+   never treated as screen frames, and an addressed question ("Photon,
+   why does pricing have a special case for Bangalore?") correctly
+   triggered a real HTTP call to the live brain-api and produced a
+   fully-grounded S2 answer via `adapter.speak()`.
+7. The Next.js `/call` page and `/api/livekit-token` route both compile
+   and serve (200) under `next dev`; the token route mints a real,
+   correctly-scoped JWT.
+
+**Known gaps, honestly**: real audio in/out (a human speaking, hearing the
+agent) is untested — this environment has no microphone/speaker to drive
+that, so it needs an actual human on a real call, same as the Phase 0
+LiveKit box that was never checked off. Screen-frame capture
+(`_pump_screen_frames`) is written against a verified API but never
+exercised with a live screen-share track — lowest priority per the plan's
+own cut order ("Screen share / vision — First to go"). `RoomInputOptions`
+logged a deprecation warning in favor of `RoomOptions` in 1.7.0 — still
+functionally correct, not yet migrated.
+
+Not built yet: the evidence panel (Phase 5) — the join page above is
+functional but has no citation/evidence UI yet, just live captions and a
+plain text Q&A fallback.
 
 ### Phase 3 — agent loop (done)
 
