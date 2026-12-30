@@ -225,7 +225,26 @@ def run_ingestion(self, repo_id: str, job_id: str):
         # ── Phase 4: Chunk + Embed ─────────────────────────────────────────
         publish("embedding", 65, "Generating embeddings...")
         from app.core.embedding.chunker import chunk_file
-        from app.core.embedding.embedder import upsert_chunks
+        from app.core.embedding.embedder import delete_repo_chunks, upsert_chunks
+
+        # Evict this repo's previous chunks before writing the new ones.
+        #
+        # Chunk ids are position-based (`{repo_id}:{path}:{idx}`), so a
+        # re-ingest OVERWRITES chunk 0..n and orphans everything past n —
+        # and it orphans every chunk whose boundaries moved, which is most of
+        # them whenever the chunker itself changes. Measured on the live
+        # corpus: drillController.ts held 50 chunks with duplicate ranges
+        # (L298-L340 twice, L346-L387 twice) and one survivor from the old
+        # chunker claiming L1-L1315 while holding 72 lines — a fabricated
+        # locator, which the standing rule forbids outright, still being
+        # retrieved and cited months later.
+        #
+        # Deleting first makes a re-ingest authoritative instead of additive.
+        # The cost is a window where the repo has no chunks: a question asked
+        # mid-ingest gets "nothing found" rather than stale-but-present code,
+        # which is the better failure — an honest gap beats a confident
+        # citation of a file that no longer looks like that.
+        delete_repo_chunks(repo_id)
 
         all_chunks = []
         for file_info in manifest:

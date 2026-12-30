@@ -52,7 +52,34 @@ export const SOURCE_ICON: Record<SourceType, string> = {
   call: "📞",
 };
 
-export const CITATION_RE = /\[(ev_[0-9a-f]+)\]/g;
+/** A citation bracket, INCLUDING the multi-id form the compose model really
+ *  emits: `[ev_a]` and `[ev_a, ev_b]`. The single-id version of this pattern
+ *  matched nothing at all in `[ev_a, ev_b]`, so those brackets rendered
+ *  literally on screen — the same bug the server-side verifier had (see
+ *  server/app/agent/verifier.py's _MARKER_RE note), just never fixed here.
+ *  Capture group 1 is the id list; split it on commas for the ids. */
+export const CITATION_RE = /\[\s*(ev_[0-9a-f]+(?:\s*,\s*ev_[0-9a-f]+)*)\s*\]/g;
+
+/** Citation ids for one matched bracket. */
+export const citationIds = (group: string): string[] =>
+  group.split(",").map((id) => id.trim()).filter(Boolean);
+
+/** The answer with every citation marker removed, for surfaces that show
+ *  plain prose rather than clickable chips (the whisper thread, the call
+ *  chat, a Slack DM). The markers stay in the stored answer — they are the
+ *  grounding contract, and the evidence panel renders them as chips — so
+ *  this is purely the split between what is kept and what is shown, the same
+ *  one call-agent/speech.py makes for what is SPOKEN.
+ *
+ *  Eats the space before the bracket too, so "platform [ev_x]." closes up to
+ *  "platform." rather than leaving "platform ." */
+export function stripCitations(text: string): string {
+  return (text || "")
+    .replace(/\s*\[\s*ev_[0-9a-f]+(?:\s*,\s*ev_[0-9a-f]+)*\s*\]/g, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
 
 /** Flatten every tool call's evidence into one ev_id -> Evidence lookup.
  * Evidence only survives in tool_trace (the final `answer` only carries

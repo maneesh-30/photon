@@ -21,6 +21,7 @@ from app.routers import jira as jira_router
 from app.routers import connectors as connectors_router
 from app.routers import custom_docs as custom_docs_router
 from app.routers import mock as mock_router
+from app.routers import whisper as whisper_router
 from app.routers import dev_github_setup
 from app.routers import dev_slack_setup
 from app.routers import dev_ask
@@ -132,6 +133,7 @@ app.include_router(jira_router.router,  prefix="/api/integrations/jira",   tags=
 app.include_router(connectors_router.router, prefix="/api/integrations/connectors", tags=["connectors"])
 app.include_router(custom_docs_router.router, prefix="/api/custom-docs", tags=["custom-docs"])
 app.include_router(mock_router.router, prefix="/api/mock", tags=["mock"])
+app.include_router(whisper_router.router, prefix="/api/whisper", tags=["whisper"])
 
 # Dev-only GitHub App manifest bootstrap — never linked from product UI,
 # not mounted in production. See app/routers/dev_github_setup.py.

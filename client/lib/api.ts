@@ -582,3 +582,76 @@ export async function readFile(
   }
   return parts.length ? parts.join("\n") : null;
 }
+
+// ── Whisper mode ─────────────────────────────────────────────────────────
+// Photon listening to a meeting on someone else's platform and answering
+// only to your side of it. Threads are private per member and enforced
+// server-side by user_id, so there is no "whose thread" parameter here —
+// you can only ever fetch your own.
+
+export type WhisperSession = {
+  id: string;
+  title: string | null;
+  source: "photon" | "external" | "bot";
+  status: "live" | "ended";
+  external_ref: string | null;
+  meeting_id: string | null;
+  created_at: string;
+  ended_at: string | null;
+  line_count: number;
+};
+
+export type WhisperLine = {
+  id: string;
+  speaker_name: string;
+  text: string;
+  is_client: boolean;
+  created_at: string;
+};
+
+export type WhisperWarning = { code: string; label: string; detail: string };
+
+export type WhisperMessage = {
+  id: string;
+  role: "suggestion" | "member" | "agent";
+  text: string;
+  trigger_text: string | null;
+  evidence: { id: string; source_type: string; locator: string; snippet: string; score: number }[] | null;
+  warnings: WhisperWarning[] | null;
+  confidence: string | null;
+  abstained: boolean;
+  created_at: string;
+};
+
+export const listWhisperSessions = () => api<WhisperSession[]>("/api/whisper/sessions");
+
+export const createWhisperSession = (body: {
+  title?: string;
+  source?: "photon" | "external" | "bot";
+  external_ref?: string;
+  meeting_slug?: string;
+}) => api<WhisperSession>("/api/whisper/sessions", { method: "POST", body: JSON.stringify(body) });
+
+export const endWhisperSession = (id: string) =>
+  api<WhisperSession>(`/api/whisper/sessions/${id}/end`, { method: "POST" });
+
+export const listWhisperLines = (id: string) =>
+  api<WhisperLine[]>(`/api/whisper/sessions/${id}/lines`);
+
+export const addWhisperLine = (id: string, body: { speaker_name: string; text: string; is_client: boolean }) =>
+  api<{ id: string; suggested_to_threads: number }>(`/api/whisper/sessions/${id}/lines`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const myWhisperThread = (sessionId: string) =>
+  api<{ id: string; session_id: string; created_at: string }>(`/api/whisper/sessions/${sessionId}/thread`);
+
+export const whisperMessages = (threadId: string) =>
+  api<WhisperMessage[]>(`/api/whisper/threads/${threadId}/messages`);
+
+export const askInWhisperThread = (threadId: string, question: string) =>
+  api<WhisperMessage>(`/api/whisper/threads/${threadId}/ask`, {
+    method: "POST",
+    body: JSON.stringify({ question }),
+  });

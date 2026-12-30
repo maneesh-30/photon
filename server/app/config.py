@@ -189,6 +189,15 @@ class Settings(BaseSettings):
     # whose user table is mostly accounts the test suites left behind.
     dev_ask_email: str = ""
 
+    # ─── Whisper mode ────────────────────────────────────────────────────
+    # A meeting-bot vendor, only needed to join Meet/Teams/Zoom on our
+    # behalf. Whisper works without it: Photon's own calls feed it
+    # directly, and anything else can POST transcript lines to
+    # /api/whisper/sessions/{id}/lines. Unset here — the adapter in
+    # app/services/whisper/providers.py is written but unverified.
+    recall_api_key: str = ""
+    recall_api_base: str = "https://us-east-1.recall.ai"
+
     rerank_enabled: bool = True
     rerank_model: str = "rerank-2.5-lite"
     rerank_pool: int = 20

@@ -20,6 +20,39 @@ from app.tools.evidence import make_evidence, tool_error, tool_result
 log = structlog.get_logger()
 
 
+def _has_content(text: str) -> bool:
+    """Mirror of the chunker's guard, applied at read time.
+
+    Same threshold deliberately: a chunk the chunker would refuse to create
+    today should not be returned from a corpus ingested before it refused.
+    """
+    return sum(c.isalnum() for c in text or "") >= 6
+
+
+def _overclaims_its_range(chunk: dict) -> bool:
+    """A locator that claims far more lines than its text holds.
+
+    The standing rule is that a locator is never fabricated, and one that
+    says L1-L1315 over 72 lines of text is exactly that: the code panel reads
+    the file back by that range and shows 1315 lines as "what the answer
+    cited". Found live in drillController.ts — a survivor of the chunker that
+    predates _contiguous_runs, still in Qdrant because a re-ingest overwrote
+    chunk ids 0..n and orphaned the rest rather than replacing the set.
+
+    Ingest now purges a repo's chunks first, so no new ones appear; this
+    keeps the ones already embedded out of an answer without demanding a
+    re-ingest of every repo. Tolerant by design — a chunk whose text is a
+    line or two short of its range is normal, and only a gross mismatch is
+    a fabricated locator.
+    """
+    start, end = chunk.get("start_line"), chunk.get("end_line")
+    if not isinstance(start, int) or not isinstance(end, int):
+        return False
+    claimed = end - start + 1
+    actual = (chunk.get("text") or "").count("\n") + 1
+    return claimed > max(actual * 2, actual + 20)
+
+
 def _rank_score(index: int, total: int) -> float:
     """Fallback only. Retrieval now carries a real score (`_score`: cosine
     from Qdrant, or the reranker's relevance when reranking ran), so this
@@ -52,6 +85,14 @@ async def _retrieve_ranked(
     """
     pool = max(top_k, get_settings().rerank_pool)
     chunks = await vector_search(repo_id, query, top_k=pool, workspace_id=workspace_id)
+    # Dropped BEFORE reranking, not after: a junk chunk that survives into the
+    # pool costs one of the reranker's slots and can still out-rank a real hit
+    # on a short query. The chunker no longer creates these (see its
+    # _has_content note), but ~27 are already embedded in this deployment's
+    # 61k and re-ingesting every repo to evict them is not worth it — so they
+    # are filtered on the way out too.
+    chunks = [c for c in chunks if _has_content(c.get("text", ""))]
+    chunks = [c for c in chunks if not _overclaims_its_range(c)]
     return await rerank_chunks(query, chunks, top_k)
 
 

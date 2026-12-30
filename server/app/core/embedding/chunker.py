@@ -35,6 +35,30 @@ def _token_estimate(text: str) -> int:
     return int(len(text) / _CHARS_PER_TOKEN)
 
 
+# A chunk has to carry enough to be worth retrieving. Symbols carve their
+# range out of a file and the parser usually ends a symbol on its last
+# statement, so the closing brace falls into the leftover run BY ITSELF —
+# producing real, embedded, retrievable chunks like:
+#
+#     quizController.ts:L217-L218      '  }\n};\n'
+#     homeGroupController.ts:L415-L416 '  }\n};\n'
+#
+# Measured on the live corpus: 27 of 61,304 chunks (0.04%). Rare, but they
+# sit INSIDE the controllers that get cited most, so they surface next to
+# real hits and reach the evidence panel as "file x, 1 line, }".
+#
+# The old guard was `text.strip()`, which only rejects whitespace — "}" is
+# not whitespace. Counting alphanumerics instead rejects any run that is
+# pure punctuation while keeping genuinely small but real code: `def cli():
+# pass` has 10, `MAX_RETRIES = 4` has 11, `}` and `});` have 0.
+MIN_ALPHANUMERIC_CHARS = 6
+
+
+def _has_content(text: str) -> bool:
+    """Whether a chunk carries anything a search could meaningfully match."""
+    return sum(c.isalnum() for c in text or "") >= MIN_ALPHANUMERIC_CHARS
+
+
 def _contiguous_runs(numbers: list[int]) -> list[tuple[int, int]]:
     """Collapse a sorted list of line numbers into (start, end) runs of
     consecutive lines, so a chunk's line range always describes the text it
@@ -147,7 +171,7 @@ def chunk_file(repo_id: str, rel_path: str, parsed: "ParsedFile", repo_root: str
                 idx += 1
                 window_lines = []
                 window_start = lineno + 1
-        if window_lines and "".join(window_lines).strip():
+        if window_lines and _has_content("".join(window_lines)):
             chunks.append(Chunk(
                 chunk_id=f"{repo_id}:{rel_path}:{idx}",
                 repo_id=repo_id,

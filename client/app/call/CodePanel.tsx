@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { readFile } from "@/lib/api";
 import { parseLocator } from "@/lib/highlight";
-import type { AgentAnswer, Evidence } from "@/lib/evidence";
+import { CITATION_RE, citationIds, type AgentAnswer, type Evidence } from "@/lib/evidence";
 import CodeSnippet from "./CodeSnippet";
 
 type Cited = {
@@ -29,6 +29,14 @@ type Cited = {
  *   printing confident, wrong line numbers — which breaks the one promise
  *   this panel makes, that someone can say "line 47" and everyone lands in
  *   the same place. So each locator is read back off disk via read_file.
+ * - It does not show every chunk RETRIEVED, only the ones the answer
+ *   actually cited. On a code-only workspace the fast path calls
+ *   search_code on every single turn (app/agent/loop.py::_fast_path_calls),
+ *   so "what's our refund policy" still comes back with a pile of weakly
+ *   matching code the answer never used. Rendering that made the panel fill
+ *   with code for questions that were not about code, and it is also how a
+ *   junk chunk ("file x, 1 line, }") reached the screen — the model never
+ *   cites those, it was the panel showing them anyway.
  * - It does not dedupe by chunk. Overlapping or adjacent chunks of one
  *   file collapse into a single region, because a stack of near-identical
  *   fragments of authController.ts is not a record of anything. Regions
@@ -101,12 +109,32 @@ function endOf(locator: string): number | null {
  *  reads as one place in the file, rather than two unrelated findings. */
 const MERGE_GAP_LINES = 25;
 
+/** Evidence ids the answer actually cited — from the inline [ev_xxx] markers
+ *  and from the verified claims, which are the two places a citation is
+ *  real. (The verifier strips claims whose ids are not in the turn's
+ *  evidence, so claims are the stricter of the two and worth reading.) */
+function citedEvidenceIds(answer?: AgentAnswer): Set<string> {
+  const ids = new Set<string>();
+  if (!answer) return ids;
+  const re = new RegExp(CITATION_RE);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(answer.answer ?? ""))) {
+    for (const id of citationIds(m[1])) ids.add(id);
+  }
+  for (const claim of answer.claims ?? []) {
+    for (const id of claim.evidence_ids ?? []) ids.add(id);
+  }
+  return ids;
+}
+
 /** Cited code evidence, grouped into contiguous regions per file. */
 function collectCitedFiles(turns: { result?: AgentAnswer }[]): Cited[] {
   type Region = { start: number; end: number; snippet: string; repoId: string | null };
   const byPath = new Map<string, Region[]>();
 
   for (const turn of turns) {
+    const citedIds = citedEvidenceIds(turn.result);
+    if (citedIds.size === 0) continue;
     for (const call of turn.result?.tool_trace ?? []) {
       // repo_id is read off the CALL, not the evidence item: the loop
       // forces it into the args of every repo-scoped tool, and evidence
@@ -115,14 +143,25 @@ function collectCitedFiles(turns: { result?: AgentAnswer }[]): Cited[] {
 
       for (const ev of (call.evidence ?? []) as Evidence[]) {
         if (ev.source_type !== "code") continue;
+        // The panel's promise is "what the answers were grounded in", and
+        // retrieved is not grounded — only cited is.
+        if (!citedIds.has(ev.id)) continue;
         const { path, startLine } = parseLocator(ev.locator);
         if (startLine === null) continue;
         const end = endOf(ev.locator) ?? startLine;
 
         const regions = byPath.get(path) ?? [];
-        const near = regions.find(
-          (r) => startLine <= r.end + MERGE_GAP_LINES && end >= r.start - MERGE_GAP_LINES
-        );
+        // Merge only when the real file can be read back. Without a repo_id
+        // the panel falls back to the CHUNK text, and a merged locator
+        // (L42-L310) paired with one chunk's text would number that chunk
+        // from line 42 — confident, wrong line numbers, which is the single
+        // thing this panel exists to avoid. Unmerged, each chunk's locator
+        // still describes exactly the text it holds.
+        const near = repoId
+          ? regions.find(
+              (r) => startLine <= r.end + MERGE_GAP_LINES && end >= r.start - MERGE_GAP_LINES
+            )
+          : undefined;
         if (near) {
           near.start = Math.min(near.start, startLine);
           near.end = Math.max(near.end, end);

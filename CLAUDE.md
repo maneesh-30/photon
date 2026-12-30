@@ -149,6 +149,269 @@ derives access from the App's PERMISSIONS, not from OAuth scopes, so
 `scope=user:email` in the authorize URL buys nothing and the call fails
 for any user with a private email — which is the GitHub default.
 
+## Code panel audit — four bugs, three of them in the data
+
+Asked to check the meeting UI's code reference: is the flow right, is the code
+fresh or stale, does code appear when nothing about code was asked, and where
+do the one-line `}` fragments come from.
+
+### 1. It showed every chunk RETRIEVED, not the ones the answer cited
+
+`collectCitedFiles` walked `tool_trace[].evidence[]` with no reference to the
+answer. On a code-only workspace the fast path calls `search_code` on EVERY
+turn (`_fast_path_calls`), so "what is our refund policy" still comes back
+with eight weakly-matching code chunks — and the panel rendered all of them.
+That is the whole of "code shown when the question was not about code", and
+it is also how a junk chunk reached the screen: the model never cites those,
+the panel was showing them anyway.
+
+Now filtered to ids that appear in the answer's `[ev_xxx]` markers or in a
+verified claim. Measured live:
+
+```
+"what does the drill controller do?"      retrieved 8  cited 3   -> shows 3
+"what is our refund policy?"              retrieved 8  cited 0   -> shows none
+"who approves a discount over 20%?"       retrieved 8  cited 0   -> shows none
+```
+
+### 2. The `}` fragments — root cause in the chunker
+
+A symbol's range ends on its last statement, so the closing brace falls into
+the leftover run BY ITSELF and became a real, embedded, retrievable chunk:
+
+```
+quizController.ts:L217-L218       '  }\n};\n'
+homeGroupController.ts:L415-L416  '  }\n};\n'
+```
+
+The guard was `text.strip()`, which only rejects whitespace — and `}` is not
+whitespace. It now counts alphanumerics (`MIN_ALPHANUMERIC_CHARS = 6`), which
+rejects pure punctuation while keeping genuinely small real code: `def cli():
+pass` has 10, `MAX_RETRIES = 4` has 11, `}` and `});` have 0.
+
+Scale, measured across the live corpus: **27 of 61,304 chunks (0.04%)** — rare,
+but they sit inside the controllers cited most often, so they surface next to
+real hits. The same threshold is applied again at READ time (`tools/code.py`),
+before reranking so a junk chunk cannot occupy one of the reranker's slots:
+61k chunks are already embedded and re-ingesting every repo to evict 27 is not
+worth it.
+
+### 3. Stale chunks, and a fabricated locator still being cited
+
+`drillController.ts` held **50 chunks** with duplicate ranges (`L298-L340`
+twice, `L346-L387` twice) and one claiming **L1-L1315 while holding 72
+lines**. That is a fabricated locator, which the standing rule forbids
+outright, and the panel reads the file back BY THAT RANGE — so it displayed
+1315 lines as "what the answer cited".
+
+Cause: chunk ids are position-based (`{repo_id}:{path}:{idx}`), so a re-ingest
+overwrites 0..n and ORPHANS everything past n — plus everything whose
+boundaries moved, which is most of them whenever the chunker itself changes.
+That survivor predates `_contiguous_runs` and had been retrieved and cited
+ever since. (TODOS.md listed "re-ingest leaves stale chunks" as a known
+defect; this is its user-visible consequence.)
+
+Ingest now calls `delete_repo_chunks()` first, making a re-ingest
+authoritative rather than additive. The cost is a window where the repo has no
+chunks — a question asked mid-ingest gets "nothing found" rather than
+stale-but-present code, which is the better failure: an honest gap beats a
+confident citation of a file that no longer looks like that.
+`_overclaims_its_range()` also rejects these at read time, so the ones already
+embedded stop being cited without re-ingesting anything.
+
+### 4. Merging + the chunk fallback produced wrong line numbers
+
+The panel's docstring says it never renders `evidence.snippet`, because a
+chunk numbered from the locator's start prints confident wrong line numbers —
+and then the code did exactly that as a fallback. Worse in multi-repo mode:
+`repo_id` is read off the tool call, and the loop deliberately does NOT set it
+there (it passes `workspace_id` instead), so `readFile` never ran and the
+fallback was ALWAYS taken.
+
+It now merges adjacent regions only when the file can actually be read back.
+Unmerged, each chunk's locator still describes exactly the text it holds, so
+the numbers stay true even on the fallback path.
+
+Eval after all of this: base **24/24** across all four columns. 106 server
+tests.
+
+## Citation markers: stored always, displayed never
+
+The rule this build already followed in two places and had quietly broken in
+three. `[ev_xxx]` markers stay in the STORED answer — they are the grounding
+contract, the verifier checks them, and the evidence panel turns them into
+clickable chips. Every surface that shows PROSE strips them: TTS
+(`call-agent/speech.py`, since Phase 5), and now the whisper thread, the call
+chat and a Slack DM, none of which have anywhere to put a chip.
+
+**The real bug underneath**: `client/lib/evidence.ts`'s `CITATION_RE` was
+`/\[(ev_[0-9a-f]+)\]/g` — single id only. The compose model routinely emits
+`[ev_a, ev_b]`, which that pattern matches **not at all**, so those brackets
+rendered literally even in the evidence panel that exists to chip them. This
+is the exact bug `verifier.py`'s `_MARKER_RE` had and had fixed server-side;
+the client copy was never updated. It now matches the id LIST, and the panel
+renders one chip per id — a single chip for two sources would hide one.
+
+`stripCitations()` (client) and `strip_citations()` (whisper's Slack surface)
+are the display-side equivalents of `for_speech()`. All three eat the space
+before the bracket, so "platform [ev_x]." closes up to "platform." rather
+than leaving "platform ." — and all three leave a non-citation bracket alone,
+so "The field [webhook_url] is empty" is untouched.
+
+Six tests cover it, including the one that matters most: the STORED message
+still has its markers. Stripping leaking into storage would break the chips,
+the verifier, and any later audit of what was actually cited.
+
+## Whisper mode (Section D) — 5 of 7, and the two that need an account
+
+Speak mode puts Photon in the room. Whisper keeps it out: the client hears
+nothing, and every suggestion lands in a private thread belonging to ONE
+workspace member.
+
+**The transcript is source-agnostic, which is the design decision the whole
+thing rests on.** Everything ends up POSTing the same line shape to
+`/api/whisper/sessions/{id}/lines` — a meeting-bot vendor, a browser
+extension, a desktop capture, the paste box in the UI, and Photon's own
+worker. That is what stops whisper being welded to one vendor, and it means
+**it works today with no external account at all**: `routers/meetings.py`
+feeds a live whisper session bound to a Photon meeting, so a real call
+already whispers.
+
+### What is built
+
+- `WhisperSession` / `WhisperLine` / `WhisperThread` / `WhisperMessage`.
+  Deliberately NOT the same table as `Meeting`: a Meeting is Photon's own
+  call (LiveKit room, slug, waiting room), while a whisper session is usually
+  somebody else's meeting on somebody else's platform, where we have a
+  transcript and nothing else.
+- **Privacy is a row, not a UI choice.** A thread has a `user_id` and every
+  read re-checks it against the caller's session. The check is not "is a
+  member of this workspace" — a COLLEAGUE must not read your thread either,
+  and a test asserts exactly that, with 404 rather than 403 so an id is never
+  confirmed to exist.
+- **The suggestion gate is looser than speak mode's, on purpose.** On a live
+  call a wrong answer is heard by the customer; here a useless suggestion
+  costs a glance, while a missed one costs the thing whisper is for. So it
+  fires on question marks, interrogatives AND implicit asks ("we need SSO",
+  "it's still broken", "send me the docs"), and skips only backchannel.
+  Firing on every line would be one LLM turn per sentence of a meeting.
+- **`is_client` is the other gate**, and it defaults to False everywhere it
+  is unknown: answering your own colleague unprompted in front of a customer
+  is worse than missing a suggestion. On Photon's own calls it is derived
+  from `speaker_user_id`, which comes from a signed token.
+- **Warnings** (`services/whisper/warnings.py`) are all derived from the
+  answer contract — internal-only sources, mixed sources, low confidence,
+  abstention, escalation — never inferred from the prose. `is_safe_to_read_aloud()`
+  is the one-line version. The Slack case is the sharp one: the Bangalore
+  pricing rationale is true, cited, and names a partner and a commission,
+  so it is exactly what must not be read to a customer verbatim.
+- Threads persist by construction: ending a session stops ingest (409 on
+  further lines) and leaves every message in place.
+
+**Verified end to end against the live stack**, in the workspace that has
+real sources:
+
+```
+[us    ] thanks for making time today
+[CLIENT] yeah no problem                              (backchannel — nothing)
+[CLIENT] why do the webhook retries stop so early?    -> 1 thread
+[us    ] good question, let me check                  (ours — nothing)
+[CLIENT] is there an AI tutor in the product?         -> 1 thread
+
+  💬 They're hardcoded to three tries [ev_e2dd8f0a] with a doubling delay
+     starting at a second [ev_75c0b801], so it tops out pretty fast.
+     evidence=9 (code)  ✅ no warnings — safe to say as-is
+```
+
+A workspace with nothing connected produces zero suggestions rather than a
+guess — same rule as refusing to join a call with no sources.
+
+### The vendor path, finished except for the key
+
+`POST /api/whisper/sessions/{id}/bot` dispatches a bot;
+`POST /api/whisper/webhooks/{session_id}/{secret}` receives the transcript.
+A vendor-shaped event was driven end to end into a real cited suggestion, so
+what remains for Meet/Zoom is a key and a public URL — not code.
+
+- **The webhook is authenticated by a per-session secret in the path**, not a
+  deployment-wide one. It is a bearer token in a URL, with the usual
+  consequence that it can land in an access log — so it is scoped to ONE
+  meeting and dies with that session, rather than being a standing key to
+  every future call. Compared with `compare_digest`. A wrong secret and an
+  unknown session both return 404, since distinct answers would make this an
+  oracle for valid session ids. It is deliberately absent from
+  `WhisperSessionRead`: a credential that rides along with every list
+  response ends up in logs and screenshots, so it has its own endpoint.
+- **Dispatch returns 501, not 500, when no vendor is configured** — nothing is
+  broken, the capability is not set up, and the message names the env var.
+- The webhook takes a vendor event OR a plain `{speaker_name, text}`, because
+  the same URL is what you hand a hand-rolled capture script.
+
+### Who is the client — and the bug the first live run found
+
+The suggestion gate hangs entirely on `is_client`, and the two paths resolve
+it in OPPOSITE directions on purpose. On Photon's own call `speaker_user_id`
+comes from a token this API signed, so membership is authoritative. Anywhere
+else there is a display name and nothing more, so the default inverts: a
+speaker is the client UNLESS they match a workspace member, matched on email
+and on the punctuation-stripped local part ("priya.nair@acme.com" → "Priya
+Nair"). Never a substring test in either direction — "Sam" matching
+"samantha@…" would silently swallow a real client's questions.
+
+The inversion is only safe because of where a suggestion lands: a false
+positive costs one unnecessary line in a private thread nobody else can see,
+while a false negative costs whisper doing nothing on the calls it exists
+for. It would not be safe if suggestions were spoken aloud, which is exactly
+why speak mode's gate is the strict one.
+
+**The bug**: `lines_from_webhook` set `is_client=False` whenever the vendor
+sent no host/external flag — which looks like the cautious choice and is the
+broken one. Most vendors send no flag, so every participant resolved as "us"
+and a Meet call fired ZERO suggestions while the transcript flowed
+perfectly — a silent failure with no symptom but absence. Caught on the first
+live webhook run, not by reading the code. It now returns None and defers to
+the name resolver:
+
+```
+86944435+rishik92    us     | thanks for joining              -> 0 threads
+Dana Whitfield       CLIENT | yeah                            -> 0 threads  (backchannel)
+Dana Whitfield       CLIENT | is there an AI tutor in this    -> 1 thread
+
+  💬 Yeah, it's got an AI tutor named Ace [ev_54285641] that handles coaching
+     and performance analysis.   confidence=high  evidence=16  no warnings
+```
+
+### What is NOT built, and why
+
+- **Bot joins Meet/Teams/Zoom.** Needs a vendor (the adapter is written
+  against Recall.ai because it covers all three with one integration) plus a
+  webhook URL the vendor can reach; this deployment binds to localhost. It
+  fails loudly with `BotProviderUnavailable` rather than returning a fake
+  session id — a session that silently never receives a transcript looks
+  exactly like a meeting where nobody spoke. `lines_from_webhook()` is a pure
+  function precisely so the parsing, which is the part that will be wrong,
+  is testable with no account.
+- **Desktop capture** — "no bot visible in the client's meeting" cannot be
+  done with a bot at all, by definition: a bot that joins a Meet call IS in
+  the participant list. It needs capture on the rep's own machine, i.e. a
+  native app this repo does not have.
+- **Slack surface** is written and DMs the member by verified EMAIL (two
+  people share a display name far more often than an email, and whispering
+  one rep's thread to another is the failure this must not have) — but it
+  needs `chat:write`, which the Slack app deliberately does not request. The
+  connection being read-only is a property a reviewer approving the app can
+  check, so enabling this has to be a deliberate re-install, not a silent
+  upgrade. It reports exactly that instead of failing obscurely.
+- **"Not on the roadmap"**, one of the TODO's own warning examples, is not
+  implemented and should not be faked: the evidence item carries source_type,
+  locator, snippet and score but not an issue's STATE, so a Jira hit cannot
+  be told apart from shipped, in-progress or rejected. Every other warning is
+  derived; this one would be a guess, and a warning that is itself a guess
+  trains people to ignore the label. Recorded as a known defect — it needs
+  `status` on connector evidence first.
+
+14 whisper tests (85 server, 141 call-agent in total); `/whisper` serves 200.
+
 ## Human sounds and "checking, one moment" — at the speech layer
 
 User request: thinking sounds ("ah", "hmm", "mmm"), a spoken "checking, please

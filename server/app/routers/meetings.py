@@ -206,7 +206,55 @@ async def append_transcript(
     )
     session.add(entry)
     await session.commit()
+
+    # Feed a whisper session bound to this meeting, if one is live.
+    #
+    # This is the path that needs no vendor at all: Photon's own call already
+    # transcribes every turn, so whisper works on it today, and the meeting-bot
+    # adapters (app/services/whisper/providers.py) post to the same place for
+    # meetings on platforms we don't own.
+    #
+    # A human line is a "client" line for whisper's purposes ONLY when the
+    # speaker is not a signed-in workspace member — that is the same
+    # distinction whisper cares about (answer what the customer asks, not what
+    # your colleague says), and speaker_user_id above is the trustworthy way
+    # to tell, since it comes from a signed token.
+    await _feed_whisper(session, meeting, payload, speaker_user_id)
     return {"ok": True}
+
+
+async def _feed_whisper(session, meeting, payload, speaker_user_id) -> None:
+    """Best-effort: whisper is an assist, and a failure here must never cost
+    the transcript write that already succeeded."""
+    if payload.role is not TranscriptRole.HUMAN:
+        return
+    try:
+        from app.models import WhisperLine, WhisperSession, WhisperStatus
+        from app.services.whisper.engine import should_suggest, suggest_for_line
+
+        whisper = (await session.execute(
+            select(WhisperSession).where(
+                WhisperSession.meeting_id == meeting.id,
+                WhisperSession.status == WhisperStatus.LIVE,
+            )
+        )).scalars().first()
+        if whisper is None:
+            return
+        line = WhisperLine(
+            session_id=whisper.id,
+            speaker_name=payload.speaker_name,
+            text=payload.text,
+            is_client=speaker_user_id is None,
+        )
+        session.add(line)
+        await session.commit()
+        await session.refresh(line)
+        if line.is_client and should_suggest(line.text):
+            await suggest_for_line(session, whisper, line)
+    except Exception as exc:  # noqa: BLE001
+        import structlog
+
+        structlog.get_logger().warning("meetings.whisper_feed_failed", error=str(exc))
 
 
 @router.get("/{slug}/transcript.md", response_class=PlainTextResponse)

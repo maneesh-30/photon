@@ -5,6 +5,7 @@ import CodeSnippet from "./CodeSnippet";
 import {
   AgentAnswer,
   CITATION_RE,
+  citationIds,
   Evidence,
   SOURCE_ICON,
   buildEvidenceMap,
@@ -35,7 +36,9 @@ function AnswerText({
   let key = 0;
   while ((m = re.exec(text))) {
     if (m.index > last) parts.push(<span key={key++}>{text.slice(last, m.index)}</span>);
-    const id = m[1];
+    // One chip per id: the model really does emit [ev_a, ev_b], and a single
+    // chip for two sources would hide one of them.
+    for (const id of citationIds(m[1])) {
     const known = evidenceMap.has(id);
     parts.push(
       <button
@@ -51,6 +54,7 @@ function AnswerText({
         {known ? (evidenceMap.get(id)!.source_type === "code" ? "💻" : SOURCE_ICON[evidenceMap.get(id)!.source_type]) : "⚠️"}
       </button>
     );
+    }
     last = m.index + m[0].length;
   }
   if (last < text.length) parts.push(<span key={key++}>{text.slice(last)}</span>);

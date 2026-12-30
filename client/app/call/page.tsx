@@ -4,7 +4,7 @@ import "@livekit/components-styles";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
 import { AgentAnswer } from "@/lib/evidence";
-import { getWorkspaceId } from "@/lib/api";
+import { createWhisperSession, getWorkspaceId } from "@/lib/api";
 import CaptionsBridge from "./CaptionsBridge";
 import CaptionsOverlay from "./CaptionsOverlay";
 import CallSetup from "./CallSetup";
@@ -329,6 +329,28 @@ export default function CallPage() {
     setPanel((prev) => (prev === tab ? null : tab));
   }, []);
 
+  const [whisperBusy, setWhisperBusy] = useState(false);
+
+  /** Bind a whisper session to THIS meeting, so every transcript line the
+   *  worker already produces starts feeding private suggestions. Nothing
+   *  else changes about the call — the client sees no difference, which is
+   *  the entire point. */
+  const startWhisper = useCallback(async () => {
+    setWhisperBusy(true);
+    try {
+      const s = await createWhisperSession({
+        title: `Call ${meetingCode}`,
+        source: "photon",
+        meeting_slug: meetingCode,
+      });
+      window.open(`/whisper?session=${s.id}`, "_blank");
+    } catch (e) {
+      console.error("whisper.start_failed", e);
+    } finally {
+      setWhisperBusy(false);
+    }
+  }, [meetingCode]);
+
   const copyCode = useCallback(() => {
     navigator.clipboard?.writeText(meetingCode);
     setCopied(true);
@@ -399,6 +421,21 @@ export default function CallPage() {
               {copied ? "copied" : meetingCode}
             </button>
             <div className="flex-1" />
+            {/* Whisper on this call. Only offered to a signed-in member — a
+                guest has no workspace to whisper in, and the server would
+                refuse anyway. Opens the private thread in a new tab so it
+                does not take the call's own tab with it. */}
+            {getToken() && meetingCode && (
+              <button
+                onClick={startWhisper}
+                disabled={whisperBusy}
+                className="text-[12px] tracking-[0.08em] transition-opacity hover:opacity-70 disabled:opacity-40"
+                style={{ color: "var(--l-terra)" }}
+                title="Photon suggests answers privately, only to you"
+              >
+                {whisperBusy ? "starting…" : "whisper"}
+              </button>
+            )}
           </header>
 
           <div className="flex min-h-0 flex-1">

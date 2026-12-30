@@ -1,3 +1,4 @@
+import secrets
 import uuid
 from datetime import datetime
 from enum import Enum
@@ -492,6 +493,153 @@ class TranscriptEntryCreate(SQLModel):
     speaker_name: str
     speaker_identity: Optional[str] = None
     text: str
+
+
+class WhisperStatus(str, Enum):
+    LIVE = "live"
+    ENDED = "ended"
+
+
+class WhisperSource(str, Enum):
+    """Where a session's transcript comes from.
+
+    PHOTON needs nothing external — Photon's own call already transcribes
+    every turn, so whisper works on it today. The other two exist because
+    whisper's whole point is working on the client's platform, which we do
+    not control: EXTERNAL is any client POSTing lines (a meeting-bot
+    vendor's webhook, a browser extension, a desktop capture), and BOT is a
+    session a vendor is driving on our behalf.
+    """
+    PHOTON = "photon"
+    EXTERNAL = "external"
+    BOT = "bot"
+
+
+class WhisperSession(SQLModel, table=True):
+    """One meeting being whispered on.
+
+    Deliberately NOT the same row as Meeting. A Meeting is Photon's own call
+    (it owns a LiveKit room, a slug, a waiting room); a whisper session is
+    usually somebody else's meeting on somebody else's platform, where we
+    have a transcript and nothing else. Forcing them into one table would
+    mean every whisper session inventing a room it does not have.
+    """
+    __tablename__ = "whisper_sessions"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    title: Optional[str] = None
+    source: WhisperSource = WhisperSource.EXTERNAL
+    status: WhisperStatus = WhisperStatus.LIVE
+    # Set when whispering on one of Photon's own calls, so the two records
+    # can be joined without duplicating the transcript.
+    meeting_id: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("meetings.id", ondelete="SET NULL"), nullable=True))
+    # The meeting URL, or a bot vendor's id for the session. Free text
+    # because every platform names its meetings differently.
+    external_ref: Optional[str] = None
+    created_by: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    # Authenticates the vendor's transcript webhook, which cannot carry a user
+    # session. Per-session rather than per-deployment so a leaked URL exposes
+    # ONE meeting's transcript and dies when that session ends, instead of
+    # being a standing key to every future call.
+    webhook_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(24))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    ended_at: Optional[datetime] = None
+
+
+class WhisperLine(SQLModel, table=True):
+    """One line of what was actually said IN the meeting — shared, not private.
+
+    `is_client` is the whole gate: a suggestion fires on what the CLIENT
+    asks, not on what our own people say, or the agent would answer its own
+    side of the conversation. It is set by the ingesting caller, which knows
+    who is external; when that is unknown the safe default is False, since a
+    missed suggestion is recoverable and an unprompted answer to your own
+    colleague is noise in front of a customer.
+    """
+    __tablename__ = "whisper_lines"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    session_id: str = Field(sa_column=Column(String, ForeignKey("whisper_sessions.id", ondelete="CASCADE"), nullable=False, index=True))
+    speaker_name: str
+    text: str
+    is_client: bool = False
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WhisperThread(SQLModel, table=True):
+    """One team member's private thread on one session.
+
+    Private is enforced by the row, not by the UI: a thread belongs to a
+    user_id, and every read checks it. The client is not a workspace member
+    and has no thread, so there is nothing for them to be shown even if they
+    somehow reached the API.
+    """
+    __tablename__ = "whisper_threads"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    session_id: str = Field(sa_column=Column(String, ForeignKey("whisper_sessions.id", ondelete="CASCADE"), nullable=False, index=True))
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    user_id: str = Field(sa_column=Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WhisperRole(str, Enum):
+    SUGGESTION = "suggestion"  # unprompted, triggered by a client question
+    MEMBER = "member"          # the team member typing privately
+    AGENT = "agent"            # Photon answering the member directly
+
+
+class WhisperMessage(SQLModel, table=True):
+    """A line in a private thread. Persists after the call by construction —
+    it is a row, and nothing deletes it when the session ends."""
+    __tablename__ = "whisper_messages"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    thread_id: str = Field(sa_column=Column(String, ForeignKey("whisper_threads.id", ondelete="CASCADE"), nullable=False, index=True))
+    role: WhisperRole = WhisperRole.SUGGESTION
+    text: str
+    # What the client said that triggered an unprompted suggestion, so the
+    # member can see what Photon thought it was answering.
+    trigger_text: Optional[str] = None
+    # The Section 4 answer contract's own fields, kept so a suggestion can be
+    # rendered with the same citation chips as any other answer.
+    evidence: Optional[list] = Field(default=None, sa_column=Column(JSON))
+    warnings: Optional[list] = Field(default=None, sa_column=Column(JSON))
+    confidence: Optional[str] = None
+    abstained: bool = False
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WhisperSessionRead(SQLModel):
+    # Deliberately without webhook_secret: this shape is returned by list
+    # endpoints, and a credential that rides along with every listing ends up
+    # in logs, screenshots and browser history. It has its own endpoint.
+    id: str
+    title: Optional[str]
+    source: WhisperSource
+    status: WhisperStatus
+    external_ref: Optional[str]
+    meeting_id: Optional[str]
+    created_at: datetime
+    ended_at: Optional[datetime]
+    line_count: int = 0
+
+
+class WhisperLineCreate(SQLModel):
+    speaker_name: str
+    text: str
+    # None means "work it out from the speaker name" (whisper/participants.py).
+    # An explicit value always wins — Photon's own calls know authoritatively.
+    is_client: Optional[bool] = None
+
+
+class WhisperMessageRead(SQLModel):
+    id: str
+    role: WhisperRole
+    text: str
+    trigger_text: Optional[str]
+    evidence: Optional[list]
+    warnings: Optional[list]
+    confidence: Optional[str]
+    abstained: bool
+    created_at: datetime
 
 
 class GitHubInstallation(SQLModel, table=True):

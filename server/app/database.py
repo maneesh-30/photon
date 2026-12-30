@@ -87,6 +87,17 @@ async def create_db_and_tables() -> None:
         await conn.execute(text(
             "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS enabled_sources JSONB"
         ))
+        await conn.execute(text(
+            "ALTER TABLE whisper_sessions ADD COLUMN IF NOT EXISTS webhook_secret VARCHAR"
+        ))
+        # Sessions created before the column existed have no secret, so their
+        # webhook can never authenticate. Filled rather than left null: a null
+        # would compare equal to a missing path segment in a careless check.
+        await conn.execute(text(
+            "UPDATE whisper_sessions SET webhook_secret = md5(random()::text || id) "
+            "WHERE webhook_secret IS NULL"
+        ))
+
         # A DATA migration, not a schema one, and the only one here.
         #
         # enabled_sources is a frozen snapshot of the source toggles as they

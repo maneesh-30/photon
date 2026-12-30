@@ -92,3 +92,66 @@ def test_chunks_respect_the_token_budget():
             f"chunk {c.start_line}-{c.end_line} is {len(c.text)} chars, "
             f"well past a {budget}-token budget"
         )
+
+
+# ── junk chunks ──────────────────────────────────────────────────────────
+# A symbol's range usually ends on its last statement, so the closing brace
+# falls into the leftover run BY ITSELF and became a real, embedded,
+# retrievable chunk. Measured on the live corpus before this guard: 27 of
+# 61,304, including quizController.ts:L217-L218 -> '  }\n};\n'. They sit
+# inside the controllers cited most often, so they surfaced next to real
+# hits and reached the evidence panel as "file x, 1 line, }".
+
+from app.core.embedding.chunker import _has_content  # noqa: E402
+
+
+def test_a_lone_closing_brace_is_not_a_chunk():
+    for junk in ["  }\n};\n", "}\n", "});", "\n\n", "    ],\n)\n", "<a></a>\n"]:
+        assert not _has_content(junk), junk
+
+
+def test_small_but_real_code_survives():
+    """The old guard was text.strip(), which only rejects whitespace — "}" is
+    not whitespace. The new one must not overcorrect into dropping genuinely
+    tiny code."""
+    for real in ["def cli():\n    pass\n", "MAX_RETRIES = 4", "export default app;",
+                 "const PORT = 3000;"]:
+        assert _has_content(real), real
+
+
+def test_the_retrieval_filter_matches_the_chunker():
+    """A chunk the chunker would refuse to create today must not be returned
+    from a corpus ingested before it refused — 61k chunks are already
+    embedded and re-ingesting every repo to evict 27 is not worth it."""
+    from app.tools.code import _has_content as read_time
+
+    for text in ["  }\n};\n", "});", "def cli():\n    pass\n", "MAX_RETRIES = 4"]:
+        assert read_time(text) == _has_content(text), text
+
+
+# ── fabricated locators already in the corpus ────────────────────────────
+
+
+def test_a_locator_claiming_far_more_than_it_holds_is_rejected():
+    """Found live: drillController.ts:L1-L1315 holding 72 lines — a survivor
+    of the chunker that predates _contiguous_runs, still in Qdrant because a
+    re-ingest overwrites chunk ids 0..n and orphans the rest. The code panel
+    reads the file back BY THAT RANGE, so it showed 1315 lines as "what the
+    answer cited"."""
+    from app.tools.code import _overclaims_its_range
+
+    assert _overclaims_its_range({"start_line": 1, "end_line": 1315, "text": "x\n" * 72})
+
+
+def test_a_normal_chunk_is_not_rejected():
+    """Tolerant on purpose — a chunk whose text is a line or two short of its
+    range is normal; only a gross mismatch is a fabricated locator."""
+    from app.tools.code import _overclaims_its_range
+
+    for chunk in (
+        {"start_line": 393, "end_line": 506, "text": "x\n" * 114},
+        {"start_line": 1, "end_line": 28, "text": "x\n" * 28},
+        {"start_line": 5, "end_line": 30, "text": "x\n" * 5},  # short, but within tolerance
+        {"start_line": None, "end_line": None, "text": "x"},
+    ):
+        assert not _overclaims_its_range(chunk), chunk

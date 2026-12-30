@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDataChannel, useLocalParticipant } from "@livekit/components-react";
 import { appendChat, CHAT_TOPIC, decodeChat, encodeChat, type ChatMessage } from "@/lib/chat";
+import { stripCitations } from "@/lib/evidence";
 
 /** Chat between the humans on the call. Photon does not read it — the panel
  *  next door is where you ask it something. */
@@ -87,7 +88,7 @@ export default function ChatPanel() {
                   </span>
                 </div>
                 <p className="mt-1 text-[14px] leading-relaxed" style={{ color: "var(--l-ink)" }}>
-                  {m.text}
+                  {stripCitations(m.text)}
                 </p>
               </li>
             ))}
