@@ -1,6 +1,8 @@
 from __future__ import annotations
 import json
 import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Optional
 
@@ -65,6 +67,7 @@ def run_ingestion(self, repo_id: str, job_id: str):
     5. Chunk + embed → Qdrant
     6. Update summary card
     """
+    started_at = time.monotonic()
     r = redis.from_url(settings.redis_url)
     engine = get_sync_engine()
 
@@ -85,6 +88,8 @@ def run_ingestion(self, repo_id: str, job_id: str):
             repo_url = repo.source_url
             repo_name = repo.name
             existing_path = repo.local_path
+            github_installation_id = repo.github_installation_id
+            workspace_id = repo.workspace_id
 
         # ── Phase 1: Fetch ─────────────────────────────────────────────────
         publish("cloning", 5, "Fetching repository...")
@@ -93,10 +98,16 @@ def run_ingestion(self, repo_id: str, job_id: str):
         if existing_path:
             local_path = existing_path
         elif repo_source == RepoSourceType.GITHUB:
-            local_path = clone_github_repo(
-                repo_url, repo_id,
-                token=settings.github_token or None
-            )
+            if github_installation_id:
+                # Imported via the GitHub App picker — use a short-lived,
+                # narrowly-scoped installation token instead of the single
+                # static GITHUB_TOKEN (which may not even have access to a
+                # private org repo brought in this way).
+                from app.services.github_app_auth import get_installation_token
+                clone_token = get_installation_token(github_installation_id)
+            else:
+                clone_token = settings.github_token or None
+            local_path = clone_github_repo(repo_url, repo_id, token=clone_token)
         elif repo_source == RepoSourceType.LOCAL:
             local_path = use_local_path(repo_url, repo_id)
         else:
@@ -188,7 +199,11 @@ def run_ingestion(self, repo_id: str, job_id: str):
                 for imp in parsed.imports:
                     resolved = _resolve_import(imp, rel_path, language)
                     if resolved:
-                        log.info("import.resolved", from_path=rel_path, to=resolved, raw=imp, language=language)
+                        # debug, not info: this fires once per resolved
+                        # import — 5,366 times for an 83-file repo — and
+                        # every line is formatted and written through
+                        # Celery's logging on the critical path.
+                        log.debug("import.resolved", from_path=rel_path, to=resolved, raw=imp, language=language)
                         loop.run_until_complete(
                             graph.upsert_import_edge(module_id, resolved, repo_id)
                         )
@@ -236,20 +251,51 @@ def run_ingestion(self, repo_id: str, job_id: str):
                         continue
 
             chunks = chunk_file(repo_id, rel_path, parsed, local_path)
+            # Tagged here rather than threaded through chunk_file()'s
+            # signature — metadata is spread straight into the Qdrant
+            # payload by upsert_chunks(), and this is the only thing a
+            # cross-repo workspace search (app.agent.loop's multi-repo
+            # disambiguation) needs beyond what chunker.py already builds.
+            for c in chunks:
+                c.metadata["workspace_id"] = workspace_id
             all_chunks.extend(chunks)
 
         publish("embedding", 70, f"Chunked into {len(all_chunks)} segments. Embedding...")
 
-        # Upsert in batches
+        # Upsert in batches, CONCURRENTLY.
+        #
+        # Measured: embedding was ~19s of a ~40s ingest for an 83-file repo,
+        # and every second of it was spent waiting on a network round-trip
+        # to the embedding API and then to Qdrant — ~19 batches, strictly
+        # one after another. The work is I/O-bound, not CPU-bound, so the
+        # GIL is not the limit here and threads are the right tool.
+        #
+        # Concurrency is deliberately modest: the embedding provider rate-
+        # limits, and a failed batch loses that slice of the repo's
+        # searchable content. Per-batch failures are still swallowed and
+        # logged individually, exactly as before, so one bad batch cannot
+        # take down an otherwise good ingest.
         batch_size = settings.embedding_batch_size
-        for i in range(0, len(all_chunks), batch_size):
-            batch = all_chunks[i : i + batch_size]
-            try:
-                upsert_chunks(batch)
-            except Exception as exc:
-                log.error("embed.batch_failed", batch=i, error=str(exc))
-            progress = 70 + int((i / max(len(all_chunks), 1)) * 25)
-            publish("embedding", progress, f"Embedded {min(i + batch_size, len(all_chunks))}/{len(all_chunks)} chunks")
+        batches = [all_chunks[i : i + batch_size] for i in range(0, len(all_chunks), batch_size)]
+        completed = 0
+        if batches:
+            with ThreadPoolExecutor(max_workers=settings.embedding_concurrency) as pool:
+                futures = {pool.submit(upsert_chunks, b): n for n, b in enumerate(batches)}
+                for future in as_completed(futures):
+                    n = futures[future]
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        log.error("embed.batch_failed", batch=n, error=str(exc))
+                    completed += 1
+                    # Progress is now by COMPLETED batches, since they no
+                    # longer finish in order.
+                    progress = 70 + int((completed / len(batches)) * 25)
+                    publish(
+                        "embedding",
+                        progress,
+                        f"Embedded {min(completed * batch_size, len(all_chunks))}/{len(all_chunks)} chunks",
+                    )
 
         # ── Phase 5: Summary card ──────────────────────────────────────────
         publish("finalizing", 97, "Generating summary card...")
@@ -260,6 +306,8 @@ def run_ingestion(self, repo_id: str, job_id: str):
             _update_repo(
                 s, repo_id,
                 status=RepoStatus.READY,
+                # Feeds the pre-import time estimate; see services/estimate.py.
+                ingest_seconds=round(time.monotonic() - started_at, 1),
                 file_count=file_count,
                 function_count=total_functions,
                 language_breakdown=lang_breakdown,
@@ -275,7 +323,12 @@ def run_ingestion(self, repo_id: str, job_id: str):
             )
 
         publish("done", 100, "Ingestion complete! Repository is ready.")
-        log.info("ingestion.complete", repo_id=repo_id, files=file_count)
+        log.info(
+            "ingestion.complete",
+            repo_id=repo_id,
+            files=file_count,
+            seconds=round(time.monotonic() - started_at, 1),
+        )
 
     except Exception as exc:
         log.error("ingestion.failed", repo_id=repo_id, error=str(exc))

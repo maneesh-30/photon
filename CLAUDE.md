@@ -38,11 +38,13 @@ dedicated OpenRouter tier or a different model, not more retry tuning.
 
 ## Current phase
 
-**Phase 5 — Evidence panel.** Phase 0 (environment) is complete — the
-manual two-person LiveKit test from its checklist is superseded by the
-Phase 4 live verification (worker joined a real room, real Deepgram
-STT/TTS). Phases 1-4 are complete — see their sections below. Phase 5
-status below.
+**Phase A, Slice 4 — multi-repo disambiguation.** Phase 0 (environment) is
+complete — the manual two-person LiveKit test from its checklist is
+superseded by the Phase 4 live verification (worker joined a real room,
+real Deepgram STT/TTS). Phases 1-5 are complete — see their sections
+below. Phase A (login, workspaces, real repo ingestion) is in progress:
+Slices 1-4 (tenant boundary, client auth, GitHub App, multi-repo
+disambiguation) are done — see their sections below.
 
 ### Phase 5 — evidence panel (done)
 
@@ -108,6 +110,354 @@ additional plumbing beyond "evidence panel" itself, and the plan's own
 cut order ranks tight voice/UI sync low ("tool trace pills, live — nice,
 not load-bearing"). Noting it here rather than silently leaving the
 question unaddressed.
+
+### Pre-flight dialog before the GitHub hand-off
+
+The user asked for a screen explaining what's about to happen — especially
+for the private-org case — shown BEFORE Connect GitHub leaves for GitHub,
+with an explicit confirmation.
+
+Rather than static instructions the user has to map onto their own
+situation, it reads the App's real state: `GET /api/integrations/github/app`
+returns slug/owner/permissions/installations straight from GitHub's `/app`.
+
+**`org_install_supported` is derived from OWNER TYPE, not a `public`
+flag** — GitHub's `/app` response does not reliably carry `public` (it came
+back absent here), but it always sends the owner. A User-owned private App
+can only be installed on that user's account, so `owner_type ==
+"Organization"` is the honest signal.
+
+`client/app/dashboard/ConnectGithubDialog.tsx` then says something
+specific: with the current App it renders "This app is owned by @RISHIK92
+(a personal account) and is private, so GitHub will only offer that
+account as an install target", the two ways out (transfer to the org, or
+make public) with a deep link to the settings page, and the note that
+personal-account installs work right now regardless. Plus the four steps,
+the actual permissions read live from the App, and a plain statement that
+selected code is cloned, chunked, sent to the embedding provider, and
+sent to the LLM at query time — gated behind an "I understand" checkbox
+that disables Continue until ticked.
+
+Live-verified in the browser against the real App.
+
+**Also confirmed working in that same screenshot**: GitHub sign-in now
+succeeds end to end — the signed-in workspace is
+`86944435+rishik92's workspace`, i.e. the noreply-email fallback added
+after the `/user/emails` 403 is what created the account. That 403 is a
+GitHub App concept trap worth remembering: a GitHub App's user token
+derives access from the App's PERMISSIONS, not from OAuth scopes, so
+`scope=user:email` in the authorize URL buys nothing and the call fails
+for any user with a private email — which is the GitHub default.
+
+## GitHub App — setup, and the three bugs that blocked it
+
+The App exists and is live: **Photon-githubabcd**, app id `4684753`, owner
+`@RISHIK92`, permissions `contents: read` + `metadata: read`. Verified by
+signing an App JWT and calling GitHub's own `GET /app` -> 200.
+
+**Operator setup (one time, per deployment):** visit
+`/dev/github-app/new` (dev-only route, never linked from the product),
+click "Create GitHub App" on GitHub, then paste the returned credentials
+into `server/.env`. `public_base_url` must match what the App is
+registered with.
+
+Three bugs sat in the path, each of which failed in a way that pointed
+somewhere unhelpful:
+
+1. **Manifest rejected: "at least one callback URL is required."**
+   The manifest set `request_oauth_on_install` but no `callback_urls` —
+   which is a DIFFERENT field from `redirect_url` (that one only receives
+   the one-time manifest-conversion code). Both real OAuth landing points
+   must be listed, or the flows 404/mismatch at runtime:
+   `/api/auth/github/callback` (sign-in, routers/auth.py) and
+   `/api/integrations/github/callback` (install, routers/github_app.py).
+
+2. **Callback 500'd AFTER the App was created — credentials lost.**
+   `data.get("webhook_secret", "")` returns `None`, not `""`: a default
+   only applies to a MISSING key, and GitHub returns the key present with
+   a null value when the App has no webhook. `html.escape(None)` then
+   threw, and because the manifest code is single-use, the client secret
+   and PEM were unrecoverable — the App had to be re-keyed by hand from
+   its settings page. Now null-tolerant.
+
+3. **`Invalid symbol 92` when signing the JWT.** 92 is ASCII for
+   backslash. A PEM is multi-line and `.env` is line-based, so the key is
+   stored with literal `\n` — and nothing ever unescaped it, so the
+   crypto library received actual backslashes. Fixed with a
+   `field_validator` on `github_app_private_key` in `config.py`, so every
+   consumer gets a real PEM; it tolerates escaped one-liners, quoted
+   values, and already-real multi-line PEMs.
+
+**Design correction while configuring it**: the install callback reads
+only `installation_id` + `state` and never an OAuth `code` — it
+authenticates as the App (JWT). So the right mechanism is the App's
+**Setup URL**, not `request_oauth_on_install`. With OAuth-on-install the
+post-install redirect goes to a *callback* URL, and with two registered
+there is no guarantee GitHub picks the install one rather than the
+sign-in one. The manifest now sets `setup_url` + `setup_on_update` and
+leaves `request_oauth_on_install` false; sign-in is unaffected, since it
+is its own flow through the callback URLs.
+
+**Verified end to end** (server side): App JWT signs -> GitHub `/app`
+200 -> `/api/auth/github/login` 307s to github.com/login/oauth/authorize
+with the right redirect_uri -> `POST /api/integrations/github/connect`
+returns a real `https://github.com/apps/photon-githubabcd/installations/new?state=…`
+URL. `installations: 0` — nobody has installed it on an account yet,
+which is the next step and needs a human to click Install.
+
+## Phase A — login, workspaces, and real repo ingestion
+
+Moving from a single-tenant demo to something a user logs into and points
+at their own code. Decisions taken with the user: **JWT first then GitHub
+App in the same phase**, **workspace-scoped from day one**, **user picks
+which repos** rather than auto-ingesting a whole org.
+
+### Slice 1 — the workspace tenant boundary (done)
+
+The inherited YASML base already had more than expected: `User`,
+email/password + JWT (`app/core/auth.py`), `Repo.owner_id`, per-user
+list/get/delete, ZIP upload and clone-by-URL. What it did **not** have:
+any org concept, GitHub auth, or an agent that respects any of it —
+`app/agent/` and `app/tools/` contain **zero** references to users or
+ownership, and `answer_question()` still falls back to
+`get_seed_repo_id()`. The client had no login page at all.
+
+- `Workspace` + `WorkspaceMember` models; `Repo.workspace_id`. A user is a
+  login; a workspace is the thing that HAS data and can be shared.
+- `app/core/workspace.py` — `get_current_workspace()` is the single choke
+  point: resolves `X-Workspace-Id` (falling back to the caller's personal
+  workspace) and verifies membership, so routers never re-derive
+  ownership. A personal workspace is created on signup AND on login, so
+  users predating this don't authenticate into nowhere.
+- Non-members get **404, never 403** — a 403 confirms an id exists.
+- `server/tests/test_tenancy.py` — 9 tests, two real users over real HTTP,
+  checking DENIAL: can't list, get or delete another workspace's repo,
+  can't borrow a workspace id, unauthenticated is rejected.
+
+**Postgres, not SQLite** — the user asked whether we should migrate;
+verified live, it's already `PostgreSQL 16.13` via `postgresql+asyncpg`
+from the docker-compose `postgres:16-alpine`. Nothing to do. (The
+`ADD COLUMN IF NOT EXISTS` migration pattern is Postgres-only anyway.)
+
+**No Alembic**: `create_all()` creates missing TABLES but never adds a
+column to an existing one, so every new column needs a line in
+`create_db_and_tables()`. Fine for now; replace with Alembic before the
+data matters.
+
+### Slice 2 — client auth (done)
+
+`client/lib/api.ts` (token + workspace header + 401 handling),
+`/login` (sign in / create account), `/dashboard` (workspace switcher,
+sources, repo list with live status), `AuthGuard`, and root now routes to
+one or the other.
+
+**Next 16 gotcha, caught by reading `node_modules/next/dist/docs/`**:
+middleware is renamed to **`proxy.ts`**. A `middleware.ts` would have
+silently done nothing. Not used in the end anyway — the token lives in
+localStorage, which the server can't read, so the guard is client-side and
+the real enforcement stays server-side (see the tenancy tests).
+
+**Trade-off stated in the code**: localStorage is XSS-readable. The
+hardened version is an httpOnly cookie set by a Next route handler
+proxying the API. This build talks to the brain-api directly from the
+browser, so the token must be reachable from JS.
+
+### Slice 3 — GitHub App: OAuth login + private-org repo access (done)
+
+User request: private orgs need real GitHub access, not a pasted public
+URL + one shared static `GITHUB_TOKEN`. One GitHub App now covers both
+"Sign in with GitHub" (an alternative to email/password, not a
+replacement) and "Connect GitHub" (per-workspace installation, so an org
+admin grants access to selected repos and the user then picks which of
+those to actually import). No webhook in this pass — deliberately: this
+deployment binds to localhost with no public URL for GitHub to reach, so
+the repo picker computes the new-vs-already-imported diff live, on every
+open, by calling GitHub's API directly. A real webhook is a documented
+follow-up, not a gap in the feature as shipped.
+
+**Backend** — `server/app/services/github_app_auth.py` (RS256 app-JWT via
+the existing `python-jose[cryptography]`, no second JWT library; Redis-
+cached installation tokens, `EX=3300`, 5min margin under GitHub's 60min
+expiry), `server/app/routers/auth.py` (`GET /github/login` /
+`GET /github/callback` — OAuth login, links to an existing `User` by
+email or creates one with `hashed_password=None`), `server/app/routers/
+github_app.py` (install + repo picker + diff-based import),
+`server/app/routers/dev_github_setup.py` (one-time manifest-flow
+bootstrap, mounted only outside production, never linked from product
+UI). New `GitHubInstallation` table; `User.github_id`/`github_login`;
+`Repo.github_repo_id`/`github_installation_id`. Migration: 7 idempotent
+`ALTER TABLE` statements in `database.py`, verified applied via `psql`.
+
+**Design correction made during implementation, not in the original
+plan**: install-initiation can't be a plain `<a href>` — a top-level
+browser navigation can't carry an `Authorization: Bearer` header, so
+there'd be no way to know which user/workspace is installing. Fixed as
+`POST /connect` (normal authenticated fetch, returns `{url}`) with the
+client doing `window.location.href = url`; workspace binding flows
+through a single-use Redis nonce (`gh:install_nonce:{nonce}`, TTL 600s,
+passed to GitHub as `state`) instead of a token-bearing redirect. Also:
+the OAuth token lands in the callback redirect as a URL **fragment**
+(`#token=...`), never a query string, so it never hits server access
+logs or a Referer header.
+
+**Real pre-existing bug fixed along the way**: `repo_fetcher.py::
+clone_github_repo` logged the token-embedded clone URL directly. Fixed
+with a redaction regex before any log call — applies to both the static
+`GITHUB_TOKEN` and installation tokens.
+
+**Frontend**: `client/lib/api.ts` (`githubLoginUrl`, `startGithubInstall`,
+`listGithubInstallations`, `listInstallationRepos`, `importGithubRepos`),
+"Continue with GitHub" on `/login`, new `client/app/auth/callback/page.tsx`
+(reads `#token=`, stores it, redirects to `/dashboard`), `/dashboard`'s
+GitHub `SourceCard` replaced with a real "Connect GitHub" button and a
+repo-picker section that opens automatically on `?installation=connected`
+(fetches the workspace's installations, opens the most recently created
+one — the redirect doesn't carry `installation_id`, so multiple
+concurrent installations would all show the latest one's picker; a real
+edge case, just not one this pass needed to solve).
+
+**Verified**: server imports cleanly, live-reloads without error, `/dev/
+github-app/new` returns 200, `POST /api/integrations/github/connect`
+correctly 401s unauthenticated, existing email/password login regression-
+tested (still works for the pre-existing test account), DB migration
+columns/table confirmed via `psql`, `npx tsc --noEmit` clean on the
+frontend. **Not verified by me**: the actual GitHub click-through (manifest
+creation, installing the app on a real org) — that needs the user's own
+GitHub account and can't be done headlessly.
+
+### Slice 4 — multi-repo disambiguation (done)
+
+User's question, paraphrased: once a workspace has ingested 10-15 repos,
+how does the agent know *which* repo a question is about? Answer at the
+time: it didn't — `app/agent/loop.py` force-injected a single `repo_id`
+(from `get_seed_repo_id()`, the fictional Meridian corpus) into every
+repo-scoped tool call, full stop. Any real multi-repo workspace would have
+silently searched the wrong repo, or the seed repo, for every question.
+
+**Two-part fix, mirroring the existing `known_accounts` pattern** (the
+planner already resolves a customer name to an `account_id` the same way):
+
+1. **Qdrant chunks are now tagged with `workspace_id` at ingest time**
+   (`app/tasks/ingestion.py`, one line added to the existing per-chunk
+   loop) alongside the `repo_id` tag they already had. `vector_search()`
+   (`app/core/embedding/embedder.py`) gained a `workspace_id` param: pass
+   a `repo_id` and it filters to that repo exactly as before (unchanged,
+   zero behavior change for the single-repo/demo path); pass `workspace_id`
+   with `repo_id=None` and it filters to every repo in that workspace at
+   once, so relevance ranking across repos decides which repo's chunks
+   actually answer the question. Repos ingested before this change have no
+   `workspace_id` payload and won't be found this way — only affects the
+   seed corpus, which is always addressed by explicit `repo_id` anyway.
+
+2. **`answer_question()` (`app/agent/loop.py`) gained a `workspace_id`
+   param**, only consulted when `repo_id` is omitted. Resolution:
+   - no `repo_id`, no `workspace_id` -> unchanged, falls back to the seed
+     repo (`get_seed_repo_id()`) — the original single-tenant demo path.
+   - `workspace_id` given, workspace has 0 or 1 READY repos -> resolved
+     the same forced way an explicit `repo_id` always was. No ambiguity,
+     nothing new to reason about.
+   - `workspace_id` given, 2+ READY repos -> **multi-repo mode**. The plan
+     prompt (`app/agent/prompts.py`) grows a "Known repos in this
+     workspace" block (id + name, same shape as `known_accounts`), and the
+     planner is told: name a specific repo -> pass its exact id; ambiguous
+     or no repo named -> omit `repo_id` entirely. `search_code` and
+     `find_usages` (the two tools that are plain vector search under the
+     hood) then search across the whole workspace via `workspace_id`.
+     `trace_symbol`, `read_file`, `explain_why`, `check_conflict` can't —
+     a Neo4j graph walk, a file read, and a provenance/conflict chain are
+     inherently per-repo — so those four now return a clear tool error
+     ("which repository? specify one of the known repos for this
+     workspace") instead of crashing, when no repo could be resolved.
+   - Same "never trust a guess" principle as the existing repo_id-override
+     logic, just widened from one id to a set: a planner-supplied `repo_id`
+     is only honored if it's actually in that workspace's known-repos list
+     (`_run_one_call`'s `known_repo_ids` check); anything else is dropped
+     rather than passed through, so a hallucinated repo id can't silently
+     return empty results for the wrong repo.
+
+**Deliberately out of scope, and said so explicitly rather than left
+implicit**: `POST /api/agent/ask(/stream)` is still fully unauthenticated
+(documented demo-scope decision, unchanged) — `workspace_id` on that
+request is client-asserted, not verified against any session, same trust
+boundary as everything else on that route today. `call-agent/orchestrator.py`
+still has no workspace concept at all (hardcoded `photon` LiveKit room, no
+login) — wiring a live call to a specific workspace is a separate, larger
+"multi-tenant call agent" problem this pass didn't touch. The one reachable
+integration point today is the web console's text-input fallback
+(`client/app/call/page.tsx`), which now best-effort forwards
+`getWorkspaceId()` from localStorage if the browser also has a dashboard
+session.
+
+**Verified live against the running stack** (Postgres/Qdrant/Neo4j, not
+mocked): all 9 `test_agent_loop.py` + `test_verifier.py` tests and all 9
+`test_tenancy.py` tests still pass unchanged. Directly exercised
+`_run_one_call`'s new branching: a bogus planner-guessed repo id is
+dropped and `workspace_id` is injected for `search_code`; a real
+known-repo id is trusted through; `trace_symbol` with no resolvable repo
+returns a clean tool error instead of crashing. Created a real workspace
+with 2 READY repos + 1 still-INGESTING repo in Postgres and confirmed
+`list_ready_repos()` returns only the 2 READY ones. Confirmed
+`answer_question()`'s three resolution branches (0 repos, 1 repo, and the
+existing seed-repo fallback) all complete without error. `npx tsc
+--noEmit` clean.
+
+### Ingest speed — 40.1s -> 16.5s, and it barely grows with repo size
+
+The user pushed back that ~28s for 83 files was too slow (target: 5-15s
+even for a big repo). Measured the phase breakdown rather than guessing:
+
+```
++ 0.0s  clone starts      + 4.0s  clone done (already --depth 1)
++ 4.0s  manifest built    +14.0s  parse + import resolution done   (~10s)
++21.0s  first embedding batch                                      (~7s graph)
++40.0s  complete                                                   (~19s embedding)
+```
+
+Embedding was ~half the wall clock and **strictly sequential** — ~19
+batches, each one network round-trip to the embedding API then Qdrant,
+one after another. Replaced the loop with a `ThreadPoolExecutor`
+(`settings.embedding_concurrency = 6`); the work is I/O-bound so the GIL
+isn't the constraint. Per-batch error handling is unchanged, so one bad
+batch still can't sink an ingest.
+
+| repo | files | before | after |
+|---|---|---|---|
+| psf/requests | 83 | 40.1s | **16.5s** |
+| httpie/cli | 236 | 56-62.8s | **17.3s** |
+
+Zero `embed.batch_failed`, and verified the result is *correct*, not just
+fast: `search_code` on the freshly ingested repo returns real chunks with
+real locators. Note the new shape — **tripling the file count now adds
+under a second**, because what's left is fixed cost (clone, parse, graph).
+A `log.info("import.resolved")` firing 5,366 times per ingest was also
+dropped to debug; measurably it was not the bottleneck.
+
+### Estimated ingest time, calibrated from measurement
+
+The user asked to show users how long importing N repos will take.
+`app/services/estimate.py` + `POST /api/repos/estimate`:
+
+- **Measured, not guessed** — seeds come from the runs above, and every
+  ingest now records `Repo.ingest_seconds`, so after
+  `MIN_SAMPLES_TO_CALIBRATE` (5) real imports the model re-fits to THIS
+  deployment (least-squares on files -> seconds, with sanity guards for
+  degenerate or nonsensical fits).
+- **A range, never a single number** (0.7x-1.6x): ingest time varies with
+  network and embedding-API latency, and false precision would be worse
+  than a wide answer. Current output: 1 repo `10s-25s`, 5 repos
+  `60s-2 min`, 20 repos `4 min-9 min`.
+- The response carries `calibrated` and `sample_size` so the UI can say
+  "estimated from N previous imports" rather than implying confidence it
+  doesn't have.
+
+**Honest limitation recorded in the module**: the two calibration repos
+are close in size, so the slope is poorly determined and extrapolating to
+a 5,000-file monorepo is not supported by this data.
+
+**Measurement caveat**: a 5-repo concurrent calibration run gave much
+worse per-repo numbers (40-81s) than solo runs, because the workers
+contend. Estimates are built from solo measurements; concurrent imports
+will be slower than predicted.
 
 ### Live — Sarvam switched on for the whole voice stack (STT + TTS)
 
