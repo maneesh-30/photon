@@ -91,3 +91,35 @@ async def test_unanswerable_question_produces_clean_abstention(repo_id):
     assert result["claims"] == []
     assert result["confidence"] == "low"
     assert len(result["answer"]) > 0
+
+
+def test_fast_path_only_engages_for_code_only_calls():
+    """The plan call is skipped ONLY when every available tool is code-shaped.
+
+    The moment a call also exposes accounts, tickets, Slack or a connector,
+    choosing between sources is a real decision and the planner must run.
+    """
+    from app.agent.loop import _fast_path_calls
+
+    live = {"search_code", "search_custom_docs", "explain_why",
+            "trace_symbol", "find_usages", "read_file"}
+    assert _fast_path_calls("what port does it listen on?", live) is not None
+    # One non-code tool is enough to require planning.
+    assert _fast_path_calls("q", live | {"get_account"}) is None
+    assert _fast_path_calls("q", {"search_slack"}) is None
+    assert _fast_path_calls("q", None) is None
+
+
+def test_fast_path_pairs_explain_why_with_search_code():
+    """A "why" question must never get explain_why ALONE — on its own it
+    self-locates from the query text and explained the wrong file (the
+    documented Bangalore regression). This mirrors the plan prompt's rule."""
+    from app.agent.loop import _fast_path_calls
+
+    live = {"search_code", "search_custom_docs", "explain_why"}
+    why = [c["tool"] for c in _fast_path_calls("why does pricing special-case Bangalore?", live)]
+    assert why == ["search_code", "explain_why"]
+
+    plain = [c["tool"] for c in _fast_path_calls("what port does it listen on?", live)]
+    assert "explain_why" not in plain
+    assert plain[0] == "search_code"

@@ -65,15 +65,36 @@ def _is_retryable(exc: BaseException) -> bool:
     stop=stop_after_attempt(2),
     reraise=True,
 )
-def sync_chat(prompt: str, max_tokens: int = 1500, temperature: float = 0.1, json_mode: bool = False) -> str:
-    """Blocking call — run in a thread executor from async code."""
+def sync_chat(
+    prompt: str,
+    max_tokens: int = 1500,
+    temperature: float = 0.1,
+    json_mode: bool = False,
+    json_schema: dict | None = None,
+) -> str:
+    """Blocking call — run in a thread executor from async code.
+
+    json_schema constrains DECODING to a grammar, where json_mode only asks
+    the model to please emit JSON. That difference is the whole point: with
+    json_mode this model reliably produced almost-valid output with a stray
+    token welded on — `…}]5}`, `…}] K}`, `…}]absolut}` — which is not a
+    parsing problem to work around but a generation problem to remove.
+
+    Note `strict: False`. Strict mode forbids a free-form object, and the
+    planner's `args` is exactly that (every tool takes different arguments),
+    so a strict schema emitted `"args": {}` every time — syntactically perfect
+    and semantically empty, which is worse than malformed. Verified against
+    the live endpoint before choosing this shape.
+    """
     body = {
         "model": settings.openrouter_chat_model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
-    if json_mode:
+    if json_schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": json_schema}
+    elif json_mode:
         body["response_format"] = {"type": "json_object"}
 
     response = _client.post(_URL, headers=_headers(), json=body)

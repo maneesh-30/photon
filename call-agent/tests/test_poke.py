@@ -33,7 +33,7 @@ def _orch():
 def _capture_handle_turn(o):
     seen = []
 
-    async def fake(question):
+    async def fake(question, history=None):
         seen.append(question)
 
     o._handle_turn = fake

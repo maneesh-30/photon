@@ -9,7 +9,13 @@ from app.config import get_settings
 
 settings = get_settings()
 
-_WORDS_PER_TOKEN = 0.75  # rough approximation
+# Code is punctuation-dense, so whitespace-splitting undercounts real
+# tokens by ~2x ("const x = foo(a, b);" is 5 whitespace words but ~12
+# tokens). Measured on this repo's TypeScript: the word estimate said 737
+# tokens for a span a char estimate puts at 1428. Under-counting makes
+# chunks far larger than chunk_max_tokens intends, which is how a 144-line
+# chunk happened. Chars-per-token is the standard approximation for code.
+_CHARS_PER_TOKEN = 3.5
 
 
 @dataclass
@@ -26,7 +32,20 @@ class Chunk:
 
 
 def _token_estimate(text: str) -> int:
-    return int(len(text.split()) / _WORDS_PER_TOKEN)
+    return int(len(text) / _CHARS_PER_TOKEN)
+
+
+def _contiguous_runs(numbers: list[int]) -> list[tuple[int, int]]:
+    """Collapse a sorted list of line numbers into (start, end) runs of
+    consecutive lines, so a chunk's line range always describes the text it
+    actually holds."""
+    runs: list[tuple[int, int]] = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1] = (runs[-1][0], n)
+        else:
+            runs.append((n, n))
+    return runs
 
 
 def chunk_file(repo_id: str, rel_path: str, parsed: "ParsedFile", repo_root: str) -> list[Chunk]:
@@ -103,11 +122,17 @@ def chunk_file(repo_id: str, rel_path: str, parsed: "ParsedFile", repo_root: str
                 covered.update(range(window_start, el + 1))
 
     # ── Non-symbol lines (file-level code, imports, comments) ────────────────
+    # Uncovered lines are NOT contiguous — symbols carve holes out of the
+    # middle of a file, leaving (say) the imports at the top and a bit of
+    # wiring at the bottom. These must be chunked as SEPARATE RUNS: gathering
+    # them into one chunk produced locators like "groupController.ts:L1-L1542"
+    # holding 3439 characters, a range the snippet does not actually cover.
+    # That is a fabricated locator, which the standing rule forbids.
     uncovered = [i for i in range(1, total_lines + 1) if i not in covered]
-    if uncovered:
+    for run_start, run_end in _contiguous_runs(uncovered):
         window_lines: list[str] = []
-        window_start = uncovered[0]
-        for lineno in uncovered:
+        window_start = run_start
+        for lineno in range(run_start, run_end + 1):
             window_lines.append(lines[lineno - 1])
             if _token_estimate("".join(window_lines)) >= max_tokens:
                 chunks.append(Chunk(
@@ -122,15 +147,16 @@ def chunk_file(repo_id: str, rel_path: str, parsed: "ParsedFile", repo_root: str
                 idx += 1
                 window_lines = []
                 window_start = lineno + 1
-        if window_lines:
+        if window_lines and "".join(window_lines).strip():
             chunks.append(Chunk(
                 chunk_id=f"{repo_id}:{rel_path}:{idx}",
                 repo_id=repo_id,
                 file_path=rel_path,
                 language=parsed.language,
                 start_line=window_start,
-                end_line=uncovered[-1],
+                end_line=run_end,
                 text="".join(window_lines),
             ))
+            idx += 1
 
     return chunks

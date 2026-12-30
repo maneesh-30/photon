@@ -149,6 +149,918 @@ derives access from the App's PERMISSIONS, not from OAuth scopes, so
 `scope=user:email` in the authorize URL buys nothing and the call fails
 for any user with a private email — which is the GitHub default.
 
+## Human sounds and "checking, one moment" — at the speech layer
+
+User request: thinking sounds ("ah", "hmm", "mmm"), a spoken "checking, please
+wait" once a turn passes ~2s, and a beat after it so the answer does not tread
+on its heels.
+
+**The first of those is the thing that was measured as harmful** — licensing
+the model to open with "Ah"/"Yeah" regressed accuracy 5/5, because a
+conversational opener is chosen BEFORE the evidence is weighed and the rest of
+the sentence gets written to justify it. So it is added in a different place:
+`speech.with_thinking_sound()` glues the sound onto the string handed to
+`adapter.speak()`, after the answer has been composed, verified and cited.
+**The verdict is already fixed by then and nothing here can reach back and
+change it.** The published answer and the transcript keep the clean text; only
+the spoken copy carries the sound.
+
+- The rotation contains EMPTY slots on purpose — a thinking sound on every
+  single turn is its own tic, which is the problem it was added to solve. It
+  lands on five turns in eight.
+- It is skipped when the answer already opens with a particle ("No, …",
+  "Yeah, …"), so "Hmm, no, I'm not seeing…" never happens.
+- Indic languages get real spoken particles (`అలాగే`, `சரி`, `अच्छा`) rather
+  than a transliterated "hmm": TTS handles a real word far more reliably than
+  an onomatopoeic one, and a mangled filler is worse than none. **Untested
+  against live Sarvam audio** — worth one listen before a demo.
+
+**The filler**: `ACK_AFTER_SECONDS` is 1.5 and the wording says what it is
+doing ("Hmm, checking — one moment", "Let me check that, please wait").
+
+**The beat after it** (`POST_FILLER_PAUSE_SECONDS`, 1.0) is measured from when
+the filler was SPOKEN, not from when the answer arrived — and that detail is
+worth the extra state. A flat sleep-on-arrival delayed every answer by a
+second including ones that came back long after the filler and already had
+their gap; measured end to end through the real orchestrator, answers landed
+at 4.2-5.6s. Relative to the filler they land at **3.0-3.5s** with the gap
+intact.
+
+```
+ 2.01s  Hmm, checking — one moment.
+ 3.54s  Hmm, it runs the booking and scheduling backend for Meridian…
+
+ 2.01s  Mmm, one sec while I look.
+ 3.48s  No, I'm not seeing any sign of it — the codebase has a notification
+        service and webhooks, but no email handling.     <- no stacked sound
+```
+
+**Worth knowing**: a normal turn is ~2.5-3.5s, so at a 1.5s threshold the
+filler fires on essentially every turn. That is deliberate — the silence is
+what reads as a missed question — but if it proves chatty on a real call,
+`AGENT_ACK_AFTER_SECONDS` is the dial (and `0` switches it off entirely). None of this touches the brain-api, so the agent eval is
+unaffected by construction — no prompt changed.
+
+## Planner JSON — a grammar, not a regex; and the prompt properly structured
+
+### The eval's variance was one bug
+
+Three eval runs scored 20, 21 and 23 out of 24, and the score tracked ONE
+number: how often the planner emitted almost-valid JSON. Collected verbatim
+from the logs, every failure had the same shape — a valid `calls` array with a
+stray token welded on where the closing brace belonged:
+
+```
+…"webhook retry"}}]}}          …"rotate secret"}}]5}
+…"webhook retry"}}] K}         …"webhook retry"}}]absolut}
+…"annual plan refund"}}]uretics}    …"webhook retry"}}]      (truncated)
+```
+
+The turn then abstained with `tools=-` on a question it could answer, which
+from the outside is indistinguishable from a retrieval failure.
+
+**`json_mode` only ASKS for JSON; `response_format: json_schema` constrains
+DECODING to a grammar.** The model advertises `structured_outputs`, so this is
+available. Measured on the real plan prompt, 32 calls per arm:
+
+```
+json_object   malformed 2/32
+json_schema   malformed 0/32
+```
+
+**`strict` is deliberately `False`.** Strict mode cannot express the planner's
+free-form `args` — every tool takes different arguments — and a strict schema
+emitted `"args": {}` on every call: syntactically perfect, semantically empty,
+which is worse than malformed. Verified against the live endpoint before
+choosing the shape.
+
+The schema also fixed a second bug the measurement exposed by accident:
+`json_object` sometimes omitted `args` entirely and hoisted the argument to the
+top level (`{"tool": "search_docs", "query": …}`). The grammar makes that
+impossible.
+
+**`extract_json` is now the net under it rather than the fix.** The old greedy
+`{.*}` regex ran to the LAST brace in the string and so swallowed exactly the
+junk it needed to drop; it is replaced by a balanced scan that tracks strings
+and escapes, plus a salvage path that recovers the `calls` array on its own.
+That still earns its place because a grammar cannot prevent the one remaining
+case — output truncated at `max_tokens`. Nine tests, built from the verbatim
+failures above, including the two things it must NOT do: a brace inside a value
+must not end the scan, and genuine nonsense must still return `None` rather
+than invent a plan.
+
+**Result across three runs**: `ALL PASS` **24/24, 24/24, 24/24**; JSON failures
+0, 0, 2 (was 4-8); empty-plan retries 3, 3, 5 (was 6-7). Latency cost of
+constrained decoding, measured with interleaved arms so provider drift hits
+both equally: **+52ms median** on the plan call (1257 -> 1309ms) — so the
+~300ms swing in eval medians is the usual OpenRouter variance, not the grammar.
+
+**What is left, and why it is not worth more machinery**: the 2 remaining
+failures in the third run were not malformed at all — the provider returned a
+bare `{` and stopped. There is nothing to repair, the existing empty-plan retry
+absorbs it, and all three runs scored 24/24 anyway. It is now logged as
+`agent.llm_empty_generation` rather than as a parse failure, so the next person
+reading the logs is not sent after a parsing bug that does not exist. Not
+reproducible on demand (0/10 when probed directly).
+
+### Structuring the prompt properly
+
+The rules had grown by accretion, each carrying its measurement inline
+("Measured: told simply to 'start with yes or no', this model opened with
+'Yeah' … 6 times out of 6"). That is ~830 characters of meta-commentary shipped
+to the model on every plan and compose call, on the critical path of a live
+call — and it is a fact about this repo, not an instruction.
+
+The measurements moved into a comment block above `_RULES`; the prompt kept
+five clean sections (`# ROLE & OBJECTIVE`, `# GROUNDING RULES`,
+`# PERSONALITY & TONE`, `# HOW TO ANSWER`, `# NEVER`). **1078 -> 706 tokens,
+35% smaller, with every instruction preserved.**
+
+**One thing the trim broke, and it is the interesting part.** The affirmation
+guard went from 0/12 to **2/12** wrongly affirmed. The load-bearing text was
+not the measurement provenance — it was the concrete COUNTER-EXAMPLE inside
+it. Restoring just that, in instruction form rather than as a war story
+("asked whether it sends email, do not answer about the video upload it found
+instead"), put it back to **0/12**.
+
+That matches what OpenAI's realtime guide says about sample phrases being
+followed closely, and it is a useful rule for this prompt: **keep the example,
+drop the provenance.** A rule stated abstractly is weaker than the same rule
+with one concrete instance of getting it wrong.
+
+Verified after the restructure: `agent_eval` base **24/24**, affirmation guard
+**0/12**, and a 10-turn conversation with pronouns resolving across turns, no
+canned closers, and openers that actually vary ("Nothing on pricing or billing
+in the codebase" rather than a fourth "No, I'm not seeing any…"). 71 server
+tests, 136 call-agent tests.
+
+## Borrowing from the other voice agents — three landed, one was poison
+
+Four ideas taken from the prompt structures surveyed above. Three shipped; the
+one every guide recommends most loudly had to be thrown away, and that is the
+part worth reading.
+
+### 1. The transcript is a rough draft (shipped)
+
+LiveKit's example puts it as "treat each transcript as a rough draft of what
+was said — it may contain speech-to-text errors, so don't mention the
+transcript or repeat its mistakes". Photon had nothing of the kind, despite a
+documented live failure where Sarvam heard `ఇందుకు` for `ఎందుకు` and turned a
+question into a statement. It now says to answer the INTENT when a word is
+clearly wrong, never to quote the transcript back, and to ask for a repeat
+only when the mis-hearing is what actually blocks the answer.
+
+Verified with deliberately mis-transcribed questions — the shapes real ASR
+produces, not typos:
+
+```
+"does it sent any emales anywhere"          -> answered about email, correctly, as "no"
+"what about back ground jobs is there a cue" -> answered about the queue (BullMQ on Redis)
+```
+
+No "did you mean", no repeating "emales" back.
+
+### 2. Vary the WORDING, never the VERDICT (shipped, after it backfired)
+
+OpenAI's guide says to "add a Variety rule to reduce robotic phrasing", and
+this build had earned one: banning the canned closing offer just grew a new
+tic, with 6 of 6 answers opening on the identical phrase.
+
+The plain version of that rule was actively dangerous. Measured on a question
+whose honest answer is "no" (the repo has no mail library at all):
+
+```
+"vary your phrasing"        5/5 wrongly affirmed
+same prompt, rule removed   0/5
+```
+
+**It varied the POLARITY.** The correct answer's natural opening — "No, I'm
+not seeing any…" — is itself a repeated phrase, so an instruction to avoid
+repeated phrasing pushed the model off it, and the nearest alternative opening
+is "Yeah". This is the third time in this build that a purely stylistic
+instruction has moved a verdict (after "start with yes or no", and the opener
+licence below); the shape is always the same — anything that decides how a
+sentence STARTS ends up deciding what it says.
+
+The rule now separates the two explicitly: vary the wording, but "no" stays
+"no" and "yes" stays "yes" however it is phrased. Back to 0/6.
+
+### 3. Licensed disfluency (REVERTED — do not re-add)
+
+This is the one every guide pushes hardest. LiveKit: "start responses with
+real reactions (oh, hmm, ah) and fillers (um, uh, like)". OpenAI's metaprompt
+has a Filler Words dial with four settings. Adding the equivalent here put the
+email→YouTube bug straight back, and warning against affirming INSIDE the same
+bullet did not save it.
+
+The asymmetry is the lesson, and it is now recorded above `_RULES` so nobody
+re-adds it: **those guides are written for task-flow agents** — take a
+drive-thru order, book a table — where affirming is usually correct and a
+stray "yeah" costs nothing. For a grounded answering agent the same warmth is
+paid for in wrong answers. Register is still worth having here, but it is
+bought with BANS on stiffness (no brochure verbs, no canned offers, no
+"certainly") rather than with LICENCES to be chatty. Those measured clean.
+
+### 4. No dead air (shipped)
+
+"Before a tool call that takes a moment, give a brief spoken acknowledgment
+first so there's no dead air." A turn is 2.1-2.9s of complete silence, which
+on a call reads as the agent having missed the question — so people repeat
+themselves and then talk over the answer.
+
+`Orchestrator._filler_if_slow` speaks after `ACK_AFTER_SECONDS` (1.5s, set
+`AGENT_ACK_AFTER_SECONDS=0` to disable). Details that matter:
+
+- It **waits on the answer** rather than sleeping blindly, so a fast turn
+  cancels it before it ever speaks, plus an `is_set()` check after the timeout
+  to close the last sliver of race — a "one sec" spoken for a question that
+  has already been answered is worse than the silence.
+- It does **not** delay the answer: the filler is spoken while the brain-api
+  call is still in flight.
+- The vision path is excluded, because it already says something before its
+  extra ~1.3s of work.
+- New `LOOKUP_FILLERS` rather than reusing `ACKNOWLEDGEMENTS`, which contains
+  "Sure, checking your screen" — true on a screen-share turn and a small lie
+  on any other, which is exactly the class of thing the grounding rules exist
+  to prevent. A test asserts no lookup filler mentions a screen.
+- Rotates like the visual one, for the reason this whole section is about.
+
+### What the measuring was worth
+
+Three of these four changes were dangerous on first draft, and none of that
+was visible by reading the output — every bad answer was fluent, cited and
+confident. Two process notes:
+
+- **An n=5 ablation is not a result.** Several of these ran 5/5 vs 0/5 (real),
+  and others 2/6 vs 0/6 (noise I briefly believed). A `# FINAL CHECK` block
+  added on the strength of one such reading measured 2/6 against 0/6 without
+  it and was removed again.
+- **Measure on the path the product actually runs.** An early harness omitted
+  `bot_types`, so it exercised a compose prompt with no persona block — which
+  no live call and no `/dev/ask` request ever gets. It disagreed with the real
+  path and sent me chasing the persona as a culprit it turned out not to be.
+
+Final state, n=12 on the shipped configuration with the persona applied:
+**0/12 wrongly affirmed**. `agent_eval` base **24/24** (tools, content,
+abstain and cites all 24/24) — the best run this build has recorded, on a run
+with a mid-range 5 planner-JSON flakes, so not a quiet-run artefact. 62 server
+tests, 136 call-agent tests.
+
+## Prompt structure — labelled sections, and pronunciations as code
+
+Taken from a read of how the well-known voice agents structure their prompts:
+OpenAI's realtime guide (eight labelled sections: Role & Objective,
+Personality & Tone, Context, Reference Pronunciations, Tools,
+Instructions/Rules, Conversation Flow, Safety & Escalation), the
+`openai-realtime-agents` metaprompt (Personality and Tone, with explicit
+Filler Words and Pacing dials, then Instructions, then Conversation States),
+LiveKit's own `examples/drive_thru` (Outcome / Voice & personality / How to
+work / Hard constraints, marked with comments in the source), ElevenLabs
+(Personality, Environment, Tone, Goal, Guardrails, Tools), and — for the
+grounded-answering half — Perplexica and Onyx.
+
+Photon's prompts were unlabelled prose plus a bullet list that had grown by
+accretion. They now carry the same kind of headers: `# ROLE & OBJECTIVE`,
+`# GROUNDING RULES`, `# PERSONALITY & TONE`, `# HOW TO ANSWER`, then
+`# TOOLS` / `# KNOWN CUSTOMER ACCOUNTS` / `# QUESTION` /
+`# HOW TO CHOOSE TOOLS` / `# OUTPUT` in the plan prompt and
+`# QUESTION` / `# EVIDENCE` / `# OUTPUT` / `# EXAMPLES` in compose. The change
+is content-preserving — the same sentences, grouped and labelled — so that any
+movement could be attributed to structure alone.
+
+**It did not move anything measurable, and the measurement is the point.**
+Three `agent_eval` base runs:
+
+```
+                     ALL PASS   malformed plan JSON   empty first-round plans
+before (tone work)     21/24            4                      6
+after sections         23/24            4                      6
+after sections         20/24            8                      7
+```
+
+The score tracks the PLANNER'S JSON failures, not the prompt structure. A run
+where the planner emitted 8 unparseable plans scored 20; one with 4 scored 23;
+the pre-change run with 4 scored 21. Every one of the failing cases in the
+worst run shows `tools=-` — no tools ran at all, because the plan came back
+empty or malformed (`{"calls": [...]}5}` and similar), so the agent abstained
+on questions it can otherwise answer.
+
+So: **the headers are kept for legibility, not because they were shown to
+help** — and the honest read of this eval is that at 3 trials per case it has
+a ±3 noise band, dominated by planner JSON reliability. That is now the
+biggest lever on this number, and it is a decoding/parsing problem, not a
+prompt-wording one.
+
+### Reference Pronunciations live in `call-agent/speech.py`, not the prompt
+
+Every guide above puts pronunciation guidance IN the prompt. That is right for
+them and wrong here, for a structural reason: those are speech-to-speech
+models, where the thing that writes the words is the thing that says them.
+Photon composes text once and uses it twice — the browser renders it with
+citation chips, and TTS reads it aloud. A prompt rule like "say four oh one
+instead of 401" would change the displayed answer too, break `claims[].text`
+as a verbatim substring of it, and break an eval case that asserts on the
+literal string `401`. (`evals/agent_eval.py` really does: `need=[["401",
+"unauthor"], …]`.)
+
+`for_speech()` already existed as exactly this seam — it is where citation
+markers are stripped — so the shaping goes there. It is deterministic, costs
+no tokens, and cannot touch the published answer:
+
+```
+published:  It's handled by `src/controllers/drillController.ts` [ev_f852ac0c], but …
+spoken:     It's handled by drill Controller, but …
+```
+
+Handled: backticks and markdown emphasis, `SCREAMING_SNAKE` and `snake_case`
+(underscores are word breaks), `camelCase`, an acronym glued to a word
+(`HTTPError` matches no camelCase pattern — there is no lowercase letter after
+the first capital — so it needs its own pass), and path-like tokens with an
+optional `:L42-L58` range, which collapse to the thing they name rather than
+being read as "s r c slash controllers slash drill controller dot t s".
+
+**Numbers are deliberately left alone.** Every TTS says "401" and "3 retries"
+correctly, and rewriting them would only create a way for the spoken and
+displayed answers to disagree.
+
+Nine tests in `call-agent/tests/test_speech.py` (130 in that suite). One
+existing test had to change: `test_unrelated_brackets_are_left_alone` asserted
+`[webhook_url]` survived verbatim. Its intent — that a non-citation bracket is
+not stripped — still holds and is still asserted; the underscore inside it is
+now spoken as a space, which is the identifier being made sayable rather than
+the bracket being touched.
+
+**Not adopted**: OpenAI's Conversation States state machine, which is built for
+task flows (take an order, book a table) rather than open support Q&A; and
+everything Perplexica does about formatting, since it is a written answer
+engine optimising for the opposite of voice — markdown headings, 2000-word
+depth.
+
+## Tone — it answered like a search result, not like someone on the call
+
+The user's read was that the system prompt was too strict and every turn felt
+like a Q&A bot. Driving a real conversation through `/dev/ask` made the tells
+concrete, and both were things the prompt was explicitly asking for:
+
+```
+YOU:   what does this codebase do?
+AGENT: Adventa is an exam-prep platform for competitive exams like JEE Main…
+YOU:   what database does it use?
+AGENT: Adventa uses Postgres via Prisma ORM with pgvector for semantic
+       question search. Would you like more details on the database schema?
+```
+
+1. **It restated the subject's name every single turn.** Nobody in a
+   conversation says "Adventa uses…" twice in a row; they say "it uses…".
+   Nothing in the prompt had ever told it there WAS a conversation.
+2. **Every answer ended with "Would you like more details?"** — which is
+   exactly what the old rule "offer more detail rather than dumping everything
+   you found" asks for, verbatim, on every turn.
+
+The voice rules now cover register (contractions, a colleague's words), the
+continuation ("once the subject is established, refer back to it the way a
+person would"), a ban on the canned closing offer, and a ban on brochure verbs
+("features", "provides", "supports", "handles" — "There's an AI tutor called
+Ace" beats "It features an AI tutor named Ace"). The few-shots were rewritten
+too, with a note that they are the TONE to match: few-shots move register far
+more than rules do, and the old ones were clipped and written, not spoken. One
+of them is now a FOLLOW-UP answer, because that shape had no example at all.
+
+### The accuracy bug this nearly shipped
+
+An early draft added "if they asked a yes/no question, start with yes or no".
+Asked *"does it send emails anywhere?"* against a repo with **no mail library
+and no `sendMail` anywhere** — verified in the clone, not inferred — it said:
+
+> "Yeah, it sends them to YouTube."
+
+The rule pushed it to commit to "yes" and then reach for the nearest retrieved
+thing. Measured rather than eyeballed, 6 runs per arm against that ground
+truth:
+
+```
+                              wrongly affirmed
+with "start with yes or no"        6/6
+without it                         3/6      <- the real bug is underneath
+after the fix below                0/6
+```
+
+Removing the rule was not enough, which is the useful part: **the underlying
+failure is pre-existing and belongs to compose, not to tone.** These tools
+retrieve by similarity, so a question about something that does not exist
+still returns the closest thing that does — ask about email, get the file that
+uploads videos — and the model treated "six results came back" as evidence the
+answer was yes. The compose prompt now says that outright, with a worked
+example of the right answer when the thing asked about simply is not there
+(say so, and mention the adjacent thing as an aside rather than as the
+answer). The yes/no rule survives only in the form that names "no" and "I'm
+not seeing any sign of it" as answers in their own right.
+
+After: *"No, I'm not seeing any sign of emails sent anywhere. It does push
+video outputs to YouTube, but there's nothing about email in the codebase."*
+
+### Cost
+
+`evals/agent_eval.py` base: **21/24, tools 23/24, content 21/24, abstain
+21/24, cites 24/24** — identical in every column to the run before the tone
+work, with the same `calico-rate` case abstaining (2 of 3, as before) plus one
+planner-JSON flake (`}]5}`, the documented pre-existing issue). So the register
+changed and nothing measurable was traded for it.
+
+Checked over a 10-turn conversation, not just a pair: pronouns resolve across
+turns, "why would they need a queue for that?" gets a causal answer rather
+than a definition, and "you mentioned pgvector earlier" resolves correctly
+**seven turns later** — which is conversation memory and the tone work paying
+off together.
+
+**Two nits left, not fixed**: a question like "where does the data for that
+come from?" was read as *training* data and abstained where "Postgres, via
+generated SQL" was available; and the model still reaches for "handles"
+occasionally despite the ban. Both are mild, and tightening the prompt further
+risks the over-affirmation this section is about.
+
+## `/dev/ask` — asking as a real user, without a token
+
+`POST /api/agent/ask` takes a client-asserted `workspace_id` and nothing
+else, so exercising it by hand meant pasting a workspace uuid out of
+Postgres — and even then it tested a configuration no real caller has, since
+a real call's persona and `allowed_tools` come from the workspace's connected
+sources, not from the payload.
+
+`server/app/routers/dev_ask.py` resolves a person the way the product does
+(email -> workspaces -> that workspace's real source groups -> the exact tool
+list a call would get) and then calls the same `answer_question()` as
+everything else. Nothing is special-cased.
+
+```
+GET  /dev/ask/whoami?as_email=…      who it would act as, and what that agent can reach
+POST /dev/ask                        {question, as_email?, workspace?, session?, meeting_slug?}
+DELETE /dev/ask/sessions             forget a stored conversation
+```
+
+- **It impersonates a user with no password and no token.** That is the point
+  and the risk, so it is mounted only when `app_env != "production"`, the same
+  gate as the other two `/dev` routers. `tests/test_dev_ask_gating.py` is a
+  static AST check that the mount stays inside that block — it fails on the
+  edit that would actually cause the problem (someone tidying the line out of
+  the guard), which no runtime test in a dev environment would catch.
+- **`session` keeps history server-side**, so a follow-up is its own curl
+  instead of resending the conversation. In-memory and lost on reload,
+  deliberately not a table: a real call's history comes from the worker or the
+  browser, never from here.
+- **`whoami` exists because nearly every confusing answer is really "it
+  resolved a different workspace than you meant" or "that source isn't
+  connected, so the tool was never offered to the planner"** — both invisible
+  in the answer, both obvious there.
+- Ambiguity is refused, not guessed: with several accounts it lists them
+  rather than picking one, since picking wrong means answering from another
+  tenant's sources. It hides the ~118 `@example.test` / `@example.com`
+  accounts the test suites have left on this box (filter only — never
+  auto-selected against), and `DEV_ASK_EMAIL` in `server/.env` skips the
+  question entirely.
+
+### The defect it found in its first real use
+
+Asked `"what did we discuss about Ace on the last call?"` against a real
+meeting, the agent answered *"I don't have records of our past calls"* — on a
+workspace with six transcribed calls. `search_past_calls` was never offered.
+
+**`Meeting.enabled_sources` is a frozen snapshot of the source toggles as they
+stood when the call was set up**, and null (meaning "use the defaults") is not
+what existing rows hold — they hold `["github", "custom_docs"]`. A source
+group added later can therefore never appear in one, so cross-call memory was
+silently off for **every call created before it shipped**, one commit after
+shipping it.
+
+Backfilled with a one-time idempotent data migration in `database.py` (the
+only data migration there — the rest are `ALTER TABLE`), verified against the
+real rows and re-run to confirm idempotency. Appending is right *specifically*
+because the group is default-on and was never OFFERED to those calls: nobody
+disabled it, it did not exist. **That reasoning does not generalise to an
+opt-in source**, and a stored list of enabled keys still cannot distinguish
+"turned off" from "did not exist yet" — so the next source group hits the same
+wall. Recorded in TODOS.md's known defects; the real fix is to record what was
+offered, not only what was enabled.
+
+After the fix, the same question answers correctly and cites
+`call:uhp2-3pqa:2026-09-12T15:18:00Z`, which matches the transcript row in
+Postgres exactly.
+
+**Noted, not fixed**: those transcript rows carry `speaker_name` as a raw
+LiveKit identity (`user:5f027db4-…`) rather than a name, because nobody poked
+on those calls and the orchestrator falls back to the identity. The snippet is
+honest but noisy, and it is pre-existing data, not something this introduced.
+
+## Memory — within a call, and across calls
+
+Both of Section A's open TODOs. They sound like one feature and are two, with
+nothing in common but the word: one is pronoun resolution on the critical path
+of a live turn, the other is a retrieval source with a citation contract.
+
+### Within a call — `server/app/agent/history.py`
+
+`answer_question()` took a bare question string, so a follow-up had no
+referent at all. "Why is that?" reached the planner as three words with no
+subject, and on the fast path those same three words went to `search_code` as
+a semantic query. The call-agent kept a transcript (`TurnState.transcript`) the
+whole time and **nothing ever read it** — that was the entire bug.
+
+**The split that matters**, because conflating the two halves is every way
+this can go wrong:
+
+| | what it is | who consumes it |
+|---|---|---|
+| `question` | what the caller actually said | the LLM, with the history block in front of it |
+| `retrieval_query` | a string that stands on its own | the search TOOLS |
+
+The model resolves the reference better than any regex, so it gets the raw
+question plus the conversation and is told to work it out. The tools cannot —
+an embedding of "why is that" matches nothing — and they are reached with no
+LLM in between on the fast path, so `resolve_query()` is **deterministic and
+0ms**: it prepends the last caller question when the utterance looks like a
+follow-up. Concatenation, not a grammatical rewrite: `"why does pricing have a
+special case for Bangalore why is that?"` embeds essentially where the tidy
+sentence does, and an LLM rewrite would hand back the ~1.7s the fast path
+exists to save.
+
+Detection is allowed to be wrong in one direction only. A false positive makes
+a search query noisier; a false negative is the bug itself. So it fires on
+anaphora in a short utterance, on elliptical openers ("and Northwind?", "what
+about the other one"), and on any very short interrogative — but deliberately
+**not** on a complete question that merely opens with "why", which would blur
+a perfectly good retrieval.
+
+**Citation markers are stripped out of remembered agent text**, both in the
+worker and again server-side. An `[ev_xxx]` id is valid only for the turn that
+produced it; left in memory the compose model cheerfully reuses it the next
+turn, where it names nothing, and `verifier.py` then strips a correct claim as
+uncited — a right answer destroyed by its own memory.
+
+**Verified live** against the running stack, on the seed corpus, and it is the
+clearest before/after in this build:
+
+```
+Q1  why does pricing have a special case for Bangalore?
+    -> partner commission rate agreed with BLR Mobility Partners [ev_80df968c]
+
+Q2  who decided that?      WITH history  -> Priya Nair, Head of Partnerships,
+                                            negotiated the BLR deal with Legal
+Q2  who decided that?      NO history    -> "CEO Sam Okafor decided that"
+```
+
+Both cite real Slack evidence and both read as confident. The second is an
+answer to a different question — which is what "no referent" looks like from
+the outside, and why this was never a cosmetic gap.
+
+History is caller-supplied (worker: `TurnState.history()`, browser: its own
+turn list) rather than read back from the transcript table, because the text
+console writes no transcript rows at all. It is client-asserted like
+`workspace_id` on that still-unauthenticated route, but it is only ever read as
+prose to resolve a pronoun against — it cannot widen which tools run or which
+tenant is read, both of which are resolved server-side and forced onto every
+call.
+
+### Across calls — `search_past_calls` (`server/app/tools/memory.py`)
+
+The transcript rows a call already writes ARE the memory. No second store and
+no summarisation pass, specifically because of the standing rule: every item
+quotes real rows and its locator (`call:abcd-efgh:2026-09-11T14:02:00Z`) can be
+checked against `GET /api/meetings/{slug}/transcript.md`. A summarised memory
+could not be cited that way — it would be the agent quoting its own paraphrase.
+
+- **Lexical, not embedded**, so it works the moment a call ends rather than
+  after an ingest, and because recalling a past call reuses that call's
+  vocabulary — the case where a dense embedding's advantage is smallest.
+- **The current call is excluded**, forced by the loop the same way
+  `workspace_id` is (`_MEETING_SLUG_TOOLS`). Without it the tool quotes the
+  caller's own sentence from ten seconds ago back at them as established fact.
+- **A question is paired with the immediately following reply only.** Scanning
+  forward for "the next agent line" attaches an answer across an intervening
+  question — a real wrong citation, not a ranking miss. An unanswered question
+  is kept with an empty answer: that is the turn the agent abstained on, which
+  is often the most useful line in a transcript.
+- Scored on the QUESTION, not the question plus the answer — the caller is
+  recalling what they asked, and a long answer otherwise drags in an unrelated
+  question.
+
+**A defect the first live run found immediately**: the query `"webhook
+retries"` scored **zero** against `"why do the webhooks only retry three
+times"` — the exact question it was recalling. Every term was present and none
+matched, because webhook/webhooks and retries/retry are different strings.
+Plural and verb-form drift between how a thing is asked now and how it was
+asked last time is the normal case, so lexical retrieval here is unusable
+without the crude `_stem()` this added. Both sides are stemmed, so precision
+barely matters ("status" -> "statu" is fine) — only consistency does.
+
+### Keeping the ~1.8s fast path
+
+`search_past_calls` is default-on for any workspace that has had a call, so
+leaving it out of `_CODE_TOOLS` would have switched the fast path OFF for every
+code-only workspace **the moment it finished its first call** — a latency
+regression arriving days after the feature, with nothing to connect it to. It
+is in the set instead, and `_RECALL_RE` applies the plan prompt's own rule
+locally (the same shape as `_WHY_RE`), so an ordinary code question never pays
+for a transcript search.
+
+### Cost, stated plainly
+
+With no history the compose prompt is **byte-for-byte** what it was before, and
+the plan prompt differs by exactly one intent-mapping line (the one that names
+the new tool, same as every other tool gets). The history block and its
+guidance paragraph are appended only when there is a conversation to talk
+about.
+
+`evals/agent_eval.py` base came back **21/24** on the run after this, with all
+three misses on `calico-rate`. That is below the documented 24/24, so it was
+A/B'd directly rather than assumed: the same question, 6 runs with the new
+prompt line and 6 without, in the same process against the same stack —
+**5/6 both arms**. The case abstains intermittently on a thin single-tool
+evidence set, which the earlier 22-23/24 variance note already describes; it is
+not tool selection moving. `cites_ok` stayed 24/24, which is the check that
+would catch a remembered `[ev_xxx]` leaking into a later turn.
+
+## Code retrieval — reranking, and the fake score that hid the problem
+
+The user asked whether code retrieval could be better. Traced the whole
+path — `search_code` -> `vector_search` -> Qdrant `code_chunks` — and it
+was **dense-only**: a Voyage embedding of the question against embeddings
+of raw code text, top_k straight out, no lexical signal and no reranking
+anywhere. Measured it against hand-labelled ground truth on the seed repo
+rather than reasoning about it, and it was worse than it looked:
+**top-1 2/8, top-3 5/8, MRR 0.473.**
+
+**Two specific failure modes, both visible in the numbers:**
+
+1. **It cannot tell a DEFINITION from a MENTION.** Querying
+   `RETRY_BACKOFF_SECONDS` ranked `notification_service.send_webhook`
+   first — which only references the constant in a docstring — above
+   `app/webhooks.py:16`, the line that defines it. An embedding of a
+   mention and an embedding of a definition sit in almost the same place.
+2. **Tests outrank source.** A test restates the question's identifiers
+   nearly verbatim, so it embeds closer to the query than the
+   implementation does, while almost never being the answer. For "why does
+   pricing have a special case for Bangalore" — the S2 demo question —
+   ranks 2 and 3 were `tests/test_pricing.py` and the actual
+   `PARTNER_CITY_RATES` branch **was not in the top 5 at all**. It was
+   reaching the compose step only because `explain_why` runs alongside.
+
+**The fix is overfetch-then-rerank** (`app/core/retrieval/rerank.py`):
+pull a pool of 20 by vector similarity (cheap, recall-oriented), then let
+a cross-encoder order them. A cross-encoder reads query and chunk
+*together*, so it can make both distinctions above; bi-encoder similarity
+structurally cannot. The document handed to it is
+`file_path + symbol_name + text`, because the path is what separates
+`tests/test_pricing.py` from `app/pricing.py` and that is invisible from
+the code body alone.
+
+```
+                 top1   top3    MRR    median
+dense only       2/8    5/8    0.473    397ms
++ rerank         6/8    8/8    0.854    750ms
+```
+
+`rerank-2.5-lite` beat full `rerank-2.5` (MRR 0.854 vs 0.812) and costs
+the same — latency is network-bound, so it barely moves with model or pool
+size. pool=20 was the sweet spot: 15 lost recall, 30 bought nothing.
+**A hand-rolled lexical/exact-identifier boost was tried and dropped** —
+it helped nothing on its own (MRR 0.469) and actively *hurt* on top of the
+reranker (0.729 vs 0.812). The cross-encoder already does that job better.
+
+**Fails open by design.** If the rerank call errors, the dense order is
+returned unchanged and a warning is logged. This is on the critical path
+of a live call: a degraded ranking is a worse answer, an exception is no
+answer at all. `RERANK_ENABLED=false` disables it entirely.
+
+**A real bug found on the way: the scores in the evidence panel were
+fabricated.** `vector_search` discarded Qdrant's `hit.score`, so
+`app/tools/code.py::_rank_score()` invented a descending ramp from rank
+order (1.0, 0.94, 0.88…). Every result looked equally confident, nothing
+downstream could threshold on relevance, and a reranker would have had
+nothing to fuse with. The real score now rides on the payload as `_score`
+(the reranker's relevance score replaces it when reranking ran, with the
+dense score preserved as `_dense_score` for debugging). Real scores on the
+seed repo spread 0.42-0.89 — the fake ramp was hiding that a rank-5 result
+was often barely related. `_rank_score` survives only as the fallback for
+unscored results (graph nodes).
+
+**`evals/retrieval_eval.py` (new), because `agent_eval.py` cannot see any
+of this.** The agent eval scores whole turns and measured 22-23/24 both
+with and without reranking — its code questions are easy enough that a
+mediocre ranking still yields a correct answer, so it is not evidence
+either way. The retrieval eval scores rank-of-the-right-chunk directly,
+with a regression floor (top1 >= 5, MRR >= 0.75), and A/Bs via
+`RERANK_ENABLED=false`. **Run it after any change to chunking, the
+embedding model, or the reranker.**
+
+**Cost, stated plainly**: ~+350ms per `search_code`/`find_usages` call.
+On the eval that moved the median turn ~2580 -> ~2660-2820ms, i.e. still
+under 3s, because most questions call one search tool at most. A question
+that calls two of them pays it twice.
+
+**Not done, and worth knowing where the remaining headroom is**: chunks
+are embedded as *raw code text only* — no file path, symbol name, kind or
+docstring in the embedded string. Adding that header at ingest should lift
+the dense pool's recall (which reranking cannot fix — it can only reorder
+what Qdrant returns), but it needs a full re-ingest of every repo, so it
+was left as a separate change rather than bundled in here. `find_usages`
+is also still a plain vector search over a "usages and references of X"
+string and never touches the Neo4j call graph, which actually knows the
+answer.
+
+## Tested against a real repo (rishik92/adventa-backend) — 3 defects
+
+The user asked to run the retrieval work against a real repo and measure
+accuracy continuously. Ingested `rishik92/adventa-backend` (Express +
+Prisma + BullMQ + Manim/YouTube, 63 files, TypeScript) and wrote 18
+retrieval cases and 16 answer cases whose ground truth was read FROM THE
+SOURCE, so the agent is graded against the repo, not against itself.
+
+**The headline: everything looked fine on the Meridian seed corpus and
+fell over on a real repo**, because the fixture is small Python functions
+(median chunk 193 chars) and a real TypeScript repo is not (median 2620).
+
+**Defect 1 — non-symbol chunks fabricated their line range.** Symbols
+carve holes out of a file, leaving the imports above and the wiring below.
+Those leftover lines were gathered into ONE chunk spanning from the first
+to the last, so `groupController.ts:L1-L1542` held 3439 characters — a
+1542-line citation whose snippet covers a sliver of it. **That is a
+fabricated locator, which the standing rule forbids outright.** Non-symbol
+lines are now chunked as separate contiguous runs (`_contiguous_runs`).
+
+**Defect 2 — the 800-char evidence cap threw away answers retrieval had
+already found.** `make_evidence` truncated every snippet to 800 chars.
+Measured: **80% of this repo's chunks lost text (vs 3% of the seed
+corpus).** The symptom was precise — `search_code` ranked the chunk
+defining `MAX_RETRIES = 4` FIRST, the constant is on line 23, the cap cut
+at roughly line 20, and the agent abstained on a question it had retrieved
+the answer to. Same for worker concurrency and the manim timeout. Now
+`evidence_snippet_max_chars` (default 2400), and truncation appends an
+explicit marker instead of happening silently.
+
+**Defect 3 — the token estimate undercounted code by ~2x.**
+`len(text.split()) / 0.75` counts whitespace words; code is punctuation
+dense. Measured on this repo: 737 estimated vs ~1428 real for the same
+span, which is how 144-line (and one 1542-line) chunks got past a
+512-token ceiling. Now `len(text) / 3.5`.
+
+After re-ingest: max chunk **1542 -> 80 lines**, median 2620 -> 1793
+chars, chunks truncated by the cap **80% -> 4%**, and **zero** chunks
+whose locator overclaims its text.
+
+**Measured on adventa-backend** (16 answer cases x 3 rounds, scored on
+stated fact + an LLM judge for closeness to the source-derived reference):
+
+```
+                              correct   closeness  cites
+old chunking + rerank          69%       2.75/5    16/16
+fixed chunking, no rerank      83%       4.00/5    48/48
+fixed chunking + rerank        88%       4.23/5    48/48
+```
+
+Retrieval ranking on the same repo: top-1 **7/18 -> 13/18**, MRR 0.551 ->
+0.796 with reranking.
+
+**The lesson worth keeping**: reranking moved RANKING a lot (+6/18 top-1)
+but final ANSWERS only +5pp, because compose sees 6-8 evidence items and
+can recover from a rank-3 hit. **Chunking was the bigger lever for answer
+quality** (69% -> 83%). Rank-1 accuracy is not the same objective as
+answer accuracy, and optimising the first does not automatically buy the
+second.
+
+**Two hypotheses the measurement killed**, recorded so nobody re-runs
+them: (a) the larger snippet cap was assumed to cost latency — it does
+not, 800 chars measured SLOWER (4748ms) than 2400 (4290ms); the ~1s swing
+seen that day was OpenRouter variance, as usual. (b) Once chunking is
+fixed the cap barely matters (1600 and 2400 score the same), because most
+chunks now fit under it — it mattered enormously only while chunks were
+oversized.
+
+**Still open, with evidence**: `"what port does the server listen on"`
+failed BOTH with and without reranking. `src/index.ts` sits at dense rank
+**35** (score 0.295), outside the pool of 20, so the reranker never sees
+it — the whole 75-line file was one chunk whose embedding averaged 17
+import lines against the two that matter. That is a RECALL failure and
+reranking cannot fix it by construction. The fix is the one already
+flagged: embed a context header (path, symbol, kind) with each chunk.
+Post-chunking-fix the question now answers correctly, but the underlying
+recall weakness is unaddressed.
+
+`server/tests/test_chunker.py` guards defects 1 and 3 (4 tests, no network).
+Seed-corpus regression after all of this: retrieval eval 6/8 top-1 / MRR
+0.854 unchanged, `agent_eval` base 22/24 (within the 22-23/24 variance
+measured that day), HARD **24/24**.
+
+## Latency — the plan call was 1.7s of provider hop, not thinking
+
+The user asked for a much faster turn and said to stay on OpenRouter. So
+the first thing measured was whether the latency is even ours:
+
+```
+trivial 20-token call, one-line prompt, via OpenRouter
+  google/gemini-3.5-flash-lite   1640ms     (current model)
+  google/gemini-3.1-flash-lite   2221ms
+  anthropic/claude-haiku-4.5     1294ms     (fastest available)
+  openai/gpt-oss-120b            1650ms
+  DIRECT Gemini API (free key)   2345-12530ms
+```
+
+**Every model costs 1.3-2.2s for a call that does no work.** That is the
+provider hop. A live turn makes two sequential LLM calls, so ~3.4s of a
+~5s turn is network round-trip before any prompt or evidence is
+considered. This settles a target of "0.5s for the brain-api": it is not
+reachable on OpenRouter with any model, at any prompt size. Direct Gemini
+on the existing key is WORSE (heavily throttled now rather than quota
+blocked), so it is not the escape hatch either.
+
+**What that leaves: make two LLM calls into one.** `_fast_path_calls()` in
+`app/agent/loop.py` skips the planning round entirely for a code-only
+workspace, applying locally the rules `build_plan_prompt` already states
+in prose — a "why does this exist" question gets `search_code` AND
+`explain_why`; anything else gets `search_code` (plus `search_custom_docs`
+when connected). Same decision, 0ms instead of ~1700ms.
+
+**Measured on the live call's REAL tool set** (15 turns/arm for latency,
+32 graded answers/arm for accuracy, adventa-backend ground truth):
+
+```
+                 correct  closeness   median   p90
+fast path on       81%     3.62/5     2885ms   3564ms
+fast path off      78%     3.41/5     4660ms   6224ms
+```
+
+**~1.8s faster and not less accurate** — slightly better, though 3pp at
+n=32 is inside the noise; the honest claim is "no measurable accuracy
+cost". Off with `AGENT_FAST_PATH=false`.
+
+**A first attempt that WAS worse, kept here because the difference is the
+whole lesson**: the original gate fired only when every tool was a plain
+search and then called ALL of them. That cost 6pp of accuracy (75% vs
+81%) AND barely helped latency, because firing two search tools gave back
+most of the saved time in a fatter compose prompt. Encoding the planner's
+actual rules beat calling everything — "skip the planner" is only safe if
+something still makes the planner's decision.
+
+**It is deliberately narrow.** It engages only when `allowed_tools` fits
+inside the code-tool set; one account, ticket, Slack or connector tool and
+the planner runs as before, because choosing between SOURCES is a real
+decision. It also never lets `explain_why` run alone — that is exactly the
+documented Bangalore regression. Two tests in
+`server/tests/test_agent_loop.py` guard both properties.
+
+**A process note worth keeping**: the first version of this was measured
+at "-40% latency" against a hand-picked 2-tool set — and would have done
+NOTHING on the real call, whose 6-tool set the gate rejected. Always
+resolve `tools_for()` for the actual workspace before trusting a latency
+number.
+
+**Where the remaining ~2.9s goes** (and what is left): compose ~1.6-2.4s
+(one unavoidable OpenRouter round-trip), `search_code` ~1.1-1.25s (Voyage
+query embedding ~400ms + Qdrant + rerank ~310ms). Below ~2.5s needs either
+a lower-latency LLM endpoint or dropping the reranker, which costs the
+accuracy it buys. Also unrelated but real: a Deepgram TTS timeout added
+17s to one live turn, and endpointing adds 0.3s (clean sentence) to 2.5s
+(when the turn detector thinks you are not finished).
+
+### Fix — endpointing truncated a live question mid-sentence
+
+Heard on a real call: the caller said **"Oh, why do you"**, paused to
+think, and the agent answered that fragment. It reads as the agent not
+listening; it is actually a timing setting.
+
+The log named the cause exactly:
+
+```
+eot prediction   probability=0.096  unlikely_threshold=0.56  endpointing_delay=2.5
+user turn committed  ... delay_completed=true
+orchestrator.speech_finalized  text='Oh, why do you'
+```
+
+The turn detector put the odds of the sentence being finished at **0.096
+against a 0.56 threshold** — it KNEW they were still talking — and the
+2.5s `max_delay` expired and committed anyway.
+
+**Why raising it is close to free**, which is the part worth remembering:
+the two delays cover DIFFERENT cases. When the detector is confident the
+sentence ended, the turn commits after `min_delay`. `max_delay` applies
+ONLY when the detector thinks the caller has not finished. So raising the
+max buys time exactly where the alternative is answering half a question,
+and costs nothing on fluent speech. `_ENDPOINTING` in
+`adapters/livekit_adapter.py` is now `{"min_delay": 0.25, "max_delay":
+6.0}` (stock streaming defaults are 0.3 / 2.5); the min is slightly lower
+because a confidently-finished sentence should not wait at all on a call.
+
+**API trap**: `AgentSession(min_endpointing_delay=..., max_endpointing_delay=...)`
+is DEPRECATED in livekit-agents 1.7.0 and is a different API from
+`turn_handling={"endpointing": {...}}`. Passing the wrong one fails
+quietly — the session just keeps the defaults. Verified against the
+installed SDK's own `_resolve_endpointing()` that the values are honoured,
+and a test asserts it so an SDK upgrade cannot silently revert this. The
+value is also logged at session start (`livekit_adapter.endpointing`),
+because a wrong endpointing value is otherwise invisible — it surfaces as
+the agent answering half a question, which looks like a model problem.
+
+Two tests in `call-agent/tests/test_adapter_api.py`; 114 pass.
+
 ## Linear, Notion, Datadog — one generic connector instead of three more
 
 Slack and Jira each earned a bespoke table and router: each has real

@@ -141,6 +141,23 @@ export function applyTraceEvent(
       });
       break;
 
+    // Conversation memory was applied. Shown because a resolved follow-up
+    // is otherwise invisible: the panel would report a search for "why is
+    // that" while the tool actually ran on something else entirely, and a
+    // resolution that went wrong would look like plain retrieval failure.
+    case "history.used":
+      upsertStage(turn, "history", {
+        label: event.resolved ? "Follow-up resolved from memory" : "Conversation memory",
+        startedT: t,
+        ms: 0,
+        marker: true,
+        state: "done",
+        detail: event.resolved
+          ? `searched as "${str(event.query)}"`
+          : `${num(event.turns)} earlier turn(s) in context`,
+      });
+      break;
+
     case "vision.start":
       upsertStage(turn, "vision", { label: "Screen frame analysis", startedT: t, state: "running" });
       break;

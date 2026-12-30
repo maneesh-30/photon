@@ -124,7 +124,17 @@ def _sync_vector_search(
         query_filter=query_filter,
         with_payload=True,
     )
-    results = [hit.payload for hit in hits if hit.payload]
+    # Keep Qdrant's real cosine score on the payload. It used to be dropped
+    # here, which forced every consumer to fake a score from rank order
+    # (app.tools.code._rank_score) — so a 0.77 match and a 0.42 one looked
+    # identical downstream, and a reranker had nothing to fuse with.
+    results = []
+    for hit in hits:
+        if not hit.payload:
+            continue
+        payload = dict(hit.payload)
+        payload["_score"] = float(hit.score)
+        results.append(payload)
     log.info("embedder.search", repo_id=repo_id, workspace_id=workspace_id, hits=len(results))
     return results
 

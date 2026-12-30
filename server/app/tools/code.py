@@ -9,9 +9,11 @@ import os
 
 import structlog
 
+from app.config import get_settings
 from app.core.embedding.embedder import vector_search
 from app.core.graph.builder import Neo4jClient
 from app.core.query_engine.retrieval import hybrid_retrieve
+from app.core.retrieval.rerank import rerank_chunks
 from app.models import QueryIntent
 from app.tools.evidence import make_evidence, tool_error, tool_result
 
@@ -19,9 +21,10 @@ log = structlog.get_logger()
 
 
 def _rank_score(index: int, total: int) -> float:
-    """Chunks come back from Qdrant already ranked by relevance but without
-    the raw cosine score attached (see app.core.query_engine.context_assembler,
-    which drops it too) — approximate a descending score from rank order."""
+    """Fallback only. Retrieval now carries a real score (`_score`: cosine
+    from Qdrant, or the reranker's relevance when reranking ran), so this
+    is used only for results that never came from a scored search — graph
+    nodes and the like."""
     if total <= 1:
         return 1.0
     return round(1.0 - (index / total) * 0.5, 4)
@@ -32,7 +35,24 @@ def _chunk_to_evidence(chunk: dict, index: int, total: int) -> dict:
     start = chunk.get("start_line")
     end = chunk.get("end_line")
     locator = f"{file_path}:L{start}-L{end}" if start is not None else file_path
-    return make_evidence("code", locator, chunk.get("text", ""), _rank_score(index, total))
+    score = chunk.get("_score")
+    score = round(float(score), 4) if score is not None else _rank_score(index, total)
+    return make_evidence("code", locator, chunk.get("text", ""), score)
+
+
+async def _retrieve_ranked(
+    query: str, repo_id: str | None, workspace_id: str | None, top_k: int
+) -> list[dict]:
+    """Overfetch by vector similarity, then rerank down to top_k.
+
+    Recall is cheap and precision is what the answer depends on, so the
+    pool is deliberately wider than top_k. `rerank_chunks` fails open, so
+    a reranker outage degrades this to plain dense search rather than
+    failing the tool.
+    """
+    pool = max(top_k, get_settings().rerank_pool)
+    chunks = await vector_search(repo_id, query, top_k=pool, workspace_id=workspace_id)
+    return await rerank_chunks(query, chunks, top_k)
 
 
 def _graph_node_to_evidence(node: dict, score: float = 0.55) -> dict:
@@ -55,7 +75,7 @@ async def search_code(query: str, repo_id: str | None = None, workspace_id: str 
     if not repo_id and not workspace_id:
         return tool_error("search_code", "no repo_id or workspace_id given — nothing to search")
     try:
-        chunks = await vector_search(repo_id, query, top_k=top_k, workspace_id=workspace_id)
+        chunks = await _retrieve_ranked(query, repo_id, workspace_id, top_k)
     except Exception as exc:  # noqa: BLE001 - surfaced as a typed tool error, not a 500
         log.error("tool.search_code_error", error=str(exc))
         return tool_error("search_code", f"search_code failed: {exc}")
@@ -91,8 +111,8 @@ async def find_usages(symbol: str, repo_id: str | None = None, workspace_id: str
     if not repo_id and not workspace_id:
         return tool_error("find_usages", "no repo_id or workspace_id given — nothing to search")
     try:
-        chunks = await vector_search(
-            repo_id, f"usages and references of {symbol}", top_k=10, workspace_id=workspace_id
+        chunks = await _retrieve_ranked(
+            f"usages and references of {symbol}", repo_id, workspace_id, top_k=10
         )
     except Exception as exc:  # noqa: BLE001
         log.error("tool.find_usages_error", error=str(exc))

@@ -165,6 +165,34 @@ class Settings(BaseSettings):
     top_k_vector: int = 10
     top_k_graph_hops: int = 3
 
+    # Reranking. Dense retrieval overfetches `rerank_pool` candidates and a
+    # cross-encoder picks the final top_k. Measured on the seed repo:
+    # MRR 0.47 -> 0.85, top-1 2/8 -> 6/8, top-3 5/8 -> 8/8, for ~310ms.
+    # pool=20 was the sweet spot — 15 lost recall, 30 bought nothing, and
+    # latency is network-bound so it barely moves with pool size.
+    # How much of a retrieved chunk reaches the compose step. 800 (the old
+    # hard-coded value) truncated 80% of a real TypeScript repo's chunks and
+    # caused the agent to abstain on facts it had already retrieved. Raising
+    # it costs prompt size, so it is tunable rather than fixed.
+    evidence_snippet_max_chars: int = 2400
+
+    # Skip the planning LLM call when every available tool is a plain
+    # search. Measured: the plan call is ~2.3s of a 5.3s turn, and a
+    # trivial 20-token call to the same OpenRouter endpoint costs ~1.7s,
+    # so it is almost entirely provider round-trip. Narrow by design — see
+    # app/agent/loop.py::_fast_path_calls.
+    agent_fast_path: bool = True
+
+    # Who /dev/ask acts as when the request doesn't say. Only read by
+    # that dev-only router (app/routers/dev_ask.py), which is not mounted
+    # in production at all. Saves passing as_email on every call on a box
+    # whose user table is mostly accounts the test suites left behind.
+    dev_ask_email: str = ""
+
+    rerank_enabled: bool = True
+    rerank_model: str = "rerank-2.5-lite"
+    rerank_pool: int = 20
+
     # JWT
     jwt_secret_key: str = Field(default="change-me-in-production-jwt-secret", alias="JWT_SECRET_KEY")
     jwt_algorithm: str = "HS256"

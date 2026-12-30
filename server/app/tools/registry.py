@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable
 
 from app.tools.code import find_usages, read_file, search_code, trace_symbol
 from app.tools.conflict import check_conflict
+from app.tools.memory import search_past_calls
 from app.tools.knowledge import (
     search_custom_docs,
     search_datadog,
@@ -166,6 +167,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "search_past_calls",
+        "description": (
+            "Search what was asked and answered on this workspace's EARLIER calls. Use for "
+            "'what did they ask last time', 'did we discuss this before', 'what did you tell "
+            "them', 'we covered this on the last call'. Returns nothing if there are no "
+            "earlier transcribed calls."
+        ),
+        "parameters": {
+            "query": {"type": "string", "required": True},
+            "top_k": {"type": "integer", "required": False, "default": 6},
+        },
+    },
+    {
         "name": "explain_why",
         "description": (
             "Trace the 'why' behind a piece of code: joins code -> commit -> ticket -> PR -> Slack "
@@ -202,6 +216,7 @@ _DISPATCH: dict[str, ToolFn] = {
     "search_linear": search_linear,
     "search_notion": search_notion,
     "search_datadog": search_datadog,
+    "search_past_calls": search_past_calls,
     "get_account": get_account_tool,
     "list_accounts": list_accounts_tool,
     "get_account_logs": get_account_logs_tool,

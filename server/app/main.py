@@ -23,6 +23,7 @@ from app.routers import custom_docs as custom_docs_router
 from app.routers import mock as mock_router
 from app.routers import dev_github_setup
 from app.routers import dev_slack_setup
+from app.routers import dev_ask
 
 log = structlog.get_logger()
 settings = get_settings()
@@ -137,6 +138,10 @@ app.include_router(mock_router.router, prefix="/api/mock", tags=["mock"])
 if settings.app_env != "production":
     app.include_router(dev_github_setup.router, prefix="/dev", tags=["dev"])
     app.include_router(dev_slack_setup.router, prefix="/dev", tags=["dev"])
+    # Impersonates a user with no token — see the module docstring. Gated
+    # by this same app_env check, which is the only thing keeping it off a
+    # deployment that holds anyone else's data.
+    app.include_router(dev_ask.router, prefix="/dev", tags=["dev"])
 
 
 # ─── WebSocket endpoint ───────────────────────────────────────────────────────

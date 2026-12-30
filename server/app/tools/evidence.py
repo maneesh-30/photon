@@ -19,6 +19,7 @@ VALID_SOURCE_TYPES = {
     "pr",
     "incident",
     "screen",  # a live screen-share frame description (app.agent.loop), not corpus evidence
+    "call",  # a line from an EARLIER call's transcript (app.tools.memory)
 }
 
 
@@ -27,13 +28,37 @@ def _make_id(source_type: str, locator: str) -> str:
     return f"ev_{h}"
 
 
+# How much of a retrieved chunk survives into the evidence the compose step
+# actually reads. This was 800, which was invisible against the Python seed
+# corpus (median chunk 193 chars, 3% affected) and catastrophic against a
+# real TypeScript repo (median 2620 chars, 80% of chunks truncated). The
+# measured symptom: search_code ranked the chunk defining MAX_RETRIES = 4
+# first, the constant sat on line 23, the cap cut at ~line 20, and the agent
+# abstained on a question it had already retrieved the answer to.
+SNIPPET_MAX_CHARS = 2400  # override with EVIDENCE_SNIPPET_MAX_CHARS
+
+
+def _snippet_cap() -> int:
+    from app.config import get_settings
+
+    return get_settings().evidence_snippet_max_chars
+
+
 def make_evidence(source_type: str, locator: str, snippet: str, score: float = 1.0) -> dict:
     assert source_type in VALID_SOURCE_TYPES, f"unknown source_type {source_type!r}"
+    text = snippet or ""
+    cap = _snippet_cap()
+    if len(text) > cap:
+        # Truncation must be VISIBLE. Silently handing the model the first
+        # N characters of a range whose locator still claims every line is
+        # how a well-retrieved fact turns into an abstention, with nothing
+        # in the trace to say why.
+        text = text[:cap] + "\n… [snippet truncated]"
     return {
         "id": _make_id(source_type, locator),
         "source_type": source_type,
         "locator": locator,
-        "snippet": (snippet or "")[:800],
+        "snippet": text,
         "score": round(float(score), 4),
         "retrieved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }

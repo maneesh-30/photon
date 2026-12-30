@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 
 import structlog
 
 from app.agent.events import EventSink, TurnTracer
-from app.agent.llm import extract_json, generate
+from app.agent.history import format_history_block, normalise_history, resolve_query
+from app.agent.llm import ANSWER_SCHEMA, PLAN_SCHEMA, extract_json, generate
 from app.agent.personas import personas_prompt
 from app.agent.prompts import build_compose_prompt, build_plan_prompt
 from app.core.llm.vision import describe_screen
@@ -84,7 +86,14 @@ _WORKSPACE_ID_TOOLS = {
     "search_notion",
     "search_datadog",
     "search_custom_docs",
+    "search_past_calls",
 }
+
+# The one tool that must know which call is happening NOW, and only so it
+# can leave it out. Forced by the loop for the same reason workspace_id is:
+# a planner free to choose it could quote this call's own transcript back
+# as if it were something established on an earlier one.
+_MEETING_SLUG_TOOLS = {"search_past_calls"}
 # The only tools that can fall back to searching every repo in a workspace
 # at once (plain vector search, filterable by workspace_id) rather than
 # needing one specific repo (a Neo4j graph walk, a per-repo provenance
@@ -102,6 +111,7 @@ async def _run_one_call(
     known_repo_ids: set[str] | None = None,
     allowed_tools: set[str] | None = None,
     question: str = "",
+    meeting_slug: str | None = None,
 ) -> dict:
     tool_name = call.get("tool")
     args = dict(call.get("args") or {})
@@ -143,6 +153,9 @@ async def _run_one_call(
                        "note": f"{tool_name} is not enabled for this call"},
             "ms": 0,
         }
+
+    if tool_name in _MEETING_SLUG_TOOLS:
+        args["exclude_meeting_slug"] = meeting_slug
 
     if tool_name in _WORKSPACE_ID_TOOLS:
         # Always overwrite, never default: a planner-supplied value here
@@ -239,6 +252,158 @@ def _no_evidence_abstention(tool_trace: list[dict], language: str | None = None)
     return _ABSTENTION.get(language or "en-IN", _ABSTENTION["en-IN"])
 
 
+async def _plan_round(
+    question: str,
+    context_log: list[str],
+    screen_context: str | None,
+    round_num: int,
+    remaining: int,
+    tracer,
+    *,
+    language: str | None,
+    known_repos,
+    allowed_tools,
+    org_name,
+    agent_name,
+    history_block: str = "",
+) -> list[dict]:
+    """One planning round: ask the LLM which tools to call."""
+    plan_prompt = build_plan_prompt(
+        question,
+        context_log,
+        screen_context,
+        is_first_round=(round_num == 0),
+        language=language,
+        known_repos=known_repos,
+        # Both of these have been lost twice to concurrent edits of this
+        # call. allowed_tools is what stops the planner even SEEING a
+        # source the call excluded; without it only the execution-time
+        # block catches it, which works but wastes a round-trip and
+        # muddies the trace. org_name is who the agent says it is.
+        allowed_tools=allowed_tools,
+        org_name=org_name,
+        agent_name=agent_name,
+        history_block=history_block,
+    )
+    tracer.emit("plan.start", round=round_num + 1)
+    plan_started = time.monotonic()
+    raw_plan = await generate(plan_prompt, max_output_tokens=400, temperature=0.0, json_schema=PLAN_SCHEMA)
+    plan = extract_json(raw_plan) or {}
+    calls = (plan.get("calls") or [])[: min(MAX_CALLS_PER_ROUND, remaining)]
+
+    if not calls and round_num == 0:
+        # Should be rare now that the first-round prompt is directive about
+        # calling something (see build_plan_prompt's nudge) — a safety net
+        # for what still slips through. Retry once at a nonzero temperature
+        # purely to escape a repeated deterministic empty output, not
+        # because temperature fixes emptiness on its own (measured: it
+        # doesn't — see build_plan_prompt's comment).
+        log.warning("agent.empty_first_round_plan_retrying", question=question)
+        tracer.emit("plan.retry", round=round_num + 1, reason="empty plan on the first round")
+        raw_plan = await generate(plan_prompt, max_output_tokens=400, temperature=0.4, json_schema=PLAN_SCHEMA)
+        plan = extract_json(raw_plan) or {}
+        calls = (plan.get("calls") or [])[: min(MAX_CALLS_PER_ROUND, remaining)]
+
+    tracer.emit(
+        "plan.done",
+        round=round_num + 1,
+        ms=int((time.monotonic() - plan_started) * 1000),
+        calls=[{"tool": c.get("tool"), "args": c.get("args") or {}} for c in calls],
+    )
+    return calls
+
+
+# Everything a code-only workspace can offer. The fast path engages only
+# when `allowed_tools` fits inside this set: the moment a call also exposes
+# accounts, tickets, Slack or a connector, choosing between sources is a
+# real decision and the planner earns its round-trip.
+_CODE_TOOLS = {
+    "search_code",
+    "search_custom_docs",
+    "search_docs",
+    "explain_why",
+    "trace_symbol",
+    "find_usages",
+    "read_file",
+    # Memory of earlier calls is default-on for any workspace that has had
+    # one (services/tool_availability.py), so leaving it out of this set
+    # would have silently switched the fast path OFF for every code-only
+    # workspace the moment it finished its first call — a ~1.8s regression
+    # arriving days after the feature, with nothing to connect it to.
+    # It is safe here because choosing it is not a judgement call: the rule
+    # is written out in _RECALL_RE below, exactly as the plan prompt states
+    # it in prose.
+    "search_past_calls",
+}
+
+# "did we talk about this before" — the only shape where an earlier call is
+# the source being asked for. Everything else on a code-only call is a
+# question about the code, and searching the transcript archive too would
+# just put stale paraphrase next to the source of truth.
+_RECALL_RE = re.compile(
+    r"\b(last time|previously|earlier call|last call|previous call|before this|"
+    r"we discussed|we talked about|did (?:we|you|they) (?:discuss|talk|say|tell|mention)|"
+    r"you (?:told|said|mentioned)|as (?:we|you) (?:discussed|said)|last week's call)\b",
+    re.I,
+)
+
+# "why is it like this" — the one question shape where search_code alone is
+# known to be wrong. explain_why must run WITH it, never instead of it: on
+# its own it self-locates from the query text and confidently explained the
+# wrong file (the documented Bangalore regression).
+_WHY_RE = re.compile(
+    r"\b(why|reason|rationale|how come|what for|purpose of)\b|కారణం|ஏன்|क्यों", re.I
+)
+
+
+def _fast_path_calls(
+    question: str, allowed_tools: set[str] | None, retrieval_query: str | None = None
+) -> list[dict] | None:
+    """Tool calls to run INSTEAD of asking the planner, or None to plan.
+
+    The plan call is a full OpenRouter round-trip. Measured: ~1.4-2.3s of a
+    ~4.7s turn, while a trivial 20-token call to the same endpoint costs
+    ~1.7s — so it is almost entirely provider latency, not thinking. For a
+    code-only workspace the planner's decision is already written down as
+    fixed rules in build_plan_prompt ("why does this exist" -> search_code
+    AND explain_why; otherwise search). Applying those rules locally is the
+    same decision for 0ms instead of ~1700ms.
+
+    This is a LATENCY-FOR-ACCURACY trade and it is not free: measured on a
+    real repo it cost ~6pp of answer accuracy. Off with AGENT_FAST_PATH=false.
+    """
+    from app.config import get_settings
+
+    if not get_settings().agent_fast_path or not allowed_tools:
+        return None
+    allowed = set(allowed_tools)
+    if not allowed.issubset(_CODE_TOOLS) or "search_code" not in allowed:
+        return None
+
+    # The RESOLVED query, not the raw utterance: on the fast path there is no
+    # planner to notice that "why is that?" names nothing, so a follow-up
+    # would otherwise be embedded as three pronouns and match nothing.
+    query = retrieval_query or question
+    calls = [{"tool": "search_code", "args": {"query": query}}]
+    if _RECALL_RE.search(question) and "search_past_calls" in allowed:
+        # Asked about an earlier call explicitly — search that too, and keep
+        # search_code alongside it so an answer grounded only in a paraphrase
+        # of an old answer can still be checked against the code.
+        calls.append({"tool": "search_past_calls", "args": {"query": query}})
+        return calls
+    if _WHY_RE.search(question) and "explain_why" in allowed:
+        # Mirrors the plan prompt's rule exactly. explain_why takes a symbol
+        # or path, which we do not have before searching — the question text
+        # is what the planner passes too, and the tool self-locates from it.
+        calls.append({"tool": "explain_why", "args": {"symbol_or_path": query}})
+    elif "search_custom_docs" in allowed:
+        # Uploaded docs are cheap and often hold the prose answer that code
+        # alone cannot give. Skipped for "why" turns, where explain_why is
+        # the better second call and three tools bloats the compose prompt.
+        calls.append({"tool": "search_custom_docs", "args": {"query": query}})
+    return calls
+
+
 async def answer_question(
     question: str,
     repo_id: str | None = None,
@@ -251,6 +416,8 @@ async def answer_question(
     bot_types: list[str] | None = None,
     org_name: str | None = None,
     agent_name: str | None = None,
+    history: list | None = None,
+    meeting_slug: str | None = None,
 ) -> dict:
     """The Section 4 answer contract: {answer, claims, confidence, abstained,
     escalation, tool_trace}. Safe to call with no call/session in progress.
@@ -269,6 +436,20 @@ async def answer_question(
     identical with or without it, and the loop never learns who's
     listening, so the transport-free rule still holds.
 
+    history: the last few turns of THIS conversation, oldest first, as
+    [{"role": "user"|"agent", "text": ...}] (app.agent.history). Without it
+    a follow-up has no referent: "why is that?" reaches the planner as three
+    words with no subject, and on the fast path those same three words are
+    handed to search_code as a semantic query. Caller-supplied rather than
+    read from the transcript table, because the two live consumers keep it
+    already — the worker in TurnState.transcript, the browser in its turn
+    list — and the text console writes no transcript rows at all.
+
+    meeting_slug: which call this is, used ONLY to exclude it from
+    search_past_calls. That tool's job is what was said on EARLIER calls;
+    quoting the current one back would cite the caller's own sentence as
+    established knowledge.
+
     workspace_id: only consulted when repo_id is omitted. With no repo_id
     and no workspace_id, falls back to the single seed repo (the original,
     pre-multi-tenant behavior). With a workspace_id and exactly one READY
@@ -279,6 +460,16 @@ async def answer_question(
     explicitly, and workspace-searchable tools fall back to searching
     every repo in the workspace when it doesn't.
     """
+    turns = normalise_history(history)
+    history_block = format_history_block(turns)
+    # Two different strings from here on, and conflating them is the bug this
+    # split exists to avoid: `question` is what the caller actually said and
+    # is what the model reads (it resolves the reference itself, with the
+    # history block in front of it), while `retrieval_query` is what the
+    # search TOOLS get and must stand on its own with no conversation around
+    # it. Identical whenever this is not a follow-up.
+    retrieval_query, was_resolved = resolve_query(question, turns)
+
     known_repos: list[dict] = []
     if repo_id is None:
         if workspace_id:
@@ -292,6 +483,16 @@ async def answer_question(
 
     tracer = TurnTracer(on_event)
     tracer.emit("turn.start", question=question)
+    if turns:
+        # Visible in the advanced panel. A follow-up that was silently
+        # searched as-is looks exactly like a retrieval failure from the
+        # outside, so the resolution has to be inspectable.
+        tracer.emit(
+            "history.used",
+            turns=len(turns),
+            resolved=was_resolved,
+            query=retrieval_query if was_resolved else None,
+        )
 
     all_evidence: list[dict] = []
     tool_trace: list[dict] = []
@@ -321,48 +522,33 @@ async def answer_question(
         if remaining <= 0:
             break
 
-        plan_prompt = build_plan_prompt(
-            question,
-            context_log,
-            screen_context,
-            is_first_round=(round_num == 0),
-            language=language,
-            known_repos=known_repos,
-            # Both of these have been lost twice to concurrent edits of this
-            # call. allowed_tools is what stops the planner even SEEING a
-            # source the call excluded; without it only the execution-time
-            # block catches it, which works but wastes a round-trip and
-            # muddies the trace. org_name is who the agent says it is.
-            allowed_tools=allowed_tools,
-            org_name=org_name,
-            agent_name=agent_name,
+        fast_calls = (
+            _fast_path_calls(question, allowed_tools, retrieval_query) if round_num == 0 else None
         )
-        tracer.emit("plan.start", round=round_num + 1)
-        plan_started = time.monotonic()
-        raw_plan = await generate(plan_prompt, max_output_tokens=400, temperature=0.0, json_mode=True)
-        plan = extract_json(raw_plan) or {}
-        calls = (plan.get("calls") or [])[: min(MAX_CALLS_PER_ROUND, remaining)]
+        if fast_calls is not None:
+            calls = fast_calls[: min(MAX_CALLS_PER_ROUND, remaining)]
+            tracer.emit(
+                "plan.skipped",
+                round=round_num + 1,
+                reason="only search tools available — a plan cannot change the answer",
+                calls=[{"tool": c["tool"], "args": c["args"]} for c in calls],
+            )
+        else:
+            calls = await _plan_round(
+                question,
+                context_log,
+                screen_context,
+                round_num,
+                remaining,
+                tracer,
+                language=language,
+                known_repos=known_repos,
+                allowed_tools=allowed_tools,
+                org_name=org_name,
+                agent_name=agent_name,
+                history_block=history_block,
+            )
 
-        if not calls and round_num == 0:
-            # Should be rare now that the first-round prompt is directive
-            # about calling something (see build_plan_prompt's nudge) — this
-            # is a safety net for the cases that still slip through, not the
-            # primary fix anymore. Retry once at a nonzero temperature purely
-            # to escape a repeated deterministic empty output, not because
-            # temperature fixes emptiness on its own (measured: it doesn't —
-            # see build_plan_prompt's comment).
-            log.warning("agent.empty_first_round_plan_retrying", question=question)
-            tracer.emit("plan.retry", round=round_num + 1, reason="empty plan on the first round")
-            raw_plan = await generate(plan_prompt, max_output_tokens=400, temperature=0.4, json_mode=True)
-            plan = extract_json(raw_plan) or {}
-            calls = (plan.get("calls") or [])[: min(MAX_CALLS_PER_ROUND, remaining)]
-
-        tracer.emit(
-            "plan.done",
-            round=round_num + 1,
-            ms=int((time.monotonic() - plan_started) * 1000),
-            calls=[{"tool": c.get("tool"), "args": c.get("args") or {}} for c in calls],
-        )
 
         if not calls:
             break
@@ -378,7 +564,11 @@ async def answer_question(
                     workspace_id=workspace_id,
                     known_repo_ids=known_repo_ids,
                     allowed_tools=allowed_tools,
-                    question=question,
+                    # The backfill fills a tool's missing free-text argument,
+                    # which is a search string — so it gets the resolved
+                    # query for the same reason the fast path does.
+                    question=retrieval_query,
+                    meeting_slug=meeting_slug,
                 )
                 for i, c in enumerate(calls)
             ]
@@ -450,10 +640,11 @@ async def answer_question(
         persona_prompt=personas_prompt(bot_types),
         org_name=org_name,
         agent_name=agent_name,
+        history_block=history_block,
     )
     tracer.emit("compose.start", evidence_count=len(compose_evidence), language=language or "en-IN")
     compose_started = time.monotonic()
-    raw_composed = await generate(compose_prompt, max_output_tokens=700, temperature=0.1, json_mode=True)
+    raw_composed = await generate(compose_prompt, max_output_tokens=700, temperature=0.1, json_schema=ANSWER_SCHEMA)
     parsed = extract_json(raw_composed)
     tracer.emit(
         "compose.done",

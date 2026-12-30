@@ -105,23 +105,107 @@ ACKNOWLEDGEMENTS = {
         "Okay, let me look.",
         "Sure, checking your screen.",
         "Got it, one moment.",
+        "Right, I can see it — one sec.",
+        "Let me take a look at that.",
+        "Mmm, looking at your screen now.",
+        "Okay, give me a second with this.",
+        "Ah, let me see what's on there.",
     ],
     "hi-IN": [
         "ठीक है, देखता हूँ।",
         "हाँ, आपकी स्क्रीन देख रहा हूँ।",
         "समझ गया, एक पल।",
+        "अच्छा, ज़रा देखता हूँ।",
+        "स्क्रीन देख रहा हूँ, एक सेकंड।",
+        "हाँ, दिख रहा है — एक पल।",
+        "रुकिए, स्क्रीन पर देखता हूँ।",
+        "ठीक है, एक सेकंड दीजिए।",
     ],
     "te-IN": [
         "సరే, చూస్తాను.",
         "అలాగే, మీ స్క్రీన్ చూస్తున్నాను.",
         "అర్థమైంది, ఒక్క నిమిషం.",
+        "సరే, ఒక్క సెకను చూస్తాను.",
+        "మీ స్క్రీన్ చూస్తున్నాను, ఒక్క క్షణం.",
+        "అవును, కనిపిస్తోంది — ఒక్క నిమిషం.",
+        "ఆగండి, స్క్రీన్ చూస్తున్నాను.",
+        "అలాగే, ఒక్క సెకను ఇవ్వండి.",
     ],
     "ta-IN": [
         "சரி, பார்க்கிறேன்.",
         "ஆம், உங்கள் திரையைப் பார்க்கிறேன்.",
         "புரிந்தது, ஒரு நிமிடம்.",
+        "சரி, ஒரு நொடி பார்க்கிறேன்.",
+        "உங்கள் திரையைப் பார்க்கிறேன், ஒரு கணம்.",
+        "ஆமா, தெரிகிறது — ஒரு நிமிடம்.",
+        "இருங்கள், திரையைப் பார்க்கிறேன்.",
+        "சரி, ஒரு நொடி கொடுங்கள்.",
     ],
 }
+
+
+# The same idea as ACKNOWLEDGEMENTS, but for an ordinary lookup rather than a
+# screen-share turn — and they cannot be shared. "Sure, checking your screen"
+# on a turn where nobody is sharing anything is a small lie about what the
+# agent is doing, which is exactly the class of thing the grounding rules
+# exist to prevent. These say only that a lookup is happening, which is true
+# by construction: this is spoken WHILE the brain-api call is in flight.
+LOOKUP_FILLERS = {
+    "en-IN": [
+        "Hmm, checking — one moment.",
+        "Let me check that, please wait.",
+        "Mmm, one sec while I look.",
+        "Right, let me pull that up.",
+        "Give me a second, I'm looking.",
+        "Ah, let me dig into that.",
+        "One moment, just checking.",
+        "Let me see what I can find.",
+        "Hold on, looking that up now.",
+        "Checking on that — bear with me.",
+    ],
+    "hi-IN": [
+        "हम्म, देख रहा हूँ — एक पल।",
+        "ज़रा देखता हूँ, एक सेकंड रुकिए।",
+        "एक पल, देख रहा हूँ।",
+        "अच्छा, ज़रा चेक करता हूँ।",
+        "एक सेकंड दीजिए, देख रहा हूँ।",
+        "रुकिए, अभी देखकर बताता हूँ।",
+        "थोड़ा रुकिए, ढूँढ रहा हूँ।",
+        "देखता हूँ क्या मिलता है।",
+        "बस एक पल, चेक कर रहा हूँ।",
+        "हाँ, अभी देखता हूँ।",
+    ],
+    "te-IN": [
+        "చూస్తున్నాను — ఒక్క నిమిషం.",
+        "కొంచెం ఆగండి, చూసి చెప్తాను.",
+        "ఒక్క సెకను, చూస్తున్నాను.",
+        "సరే, ఇప్పుడే చూస్తాను.",
+        "ఒక్క నిమిషం ఇవ్వండి, వెతుకుతున్నాను.",
+        "ఆగండి, ఇప్పుడే చెక్ చేస్తాను.",
+        "కొంచెం సమయం ఇవ్వండి, చూస్తున్నాను.",
+        "ఏం దొరుకుతుందో చూస్తాను.",
+        "ఒక్క క్షణం, చెక్ చేస్తున్నాను.",
+        "అలాగే, ఇప్పుడే చూస్తాను.",
+    ],
+    "ta-IN": [
+        "பார்க்கிறேன் — ஒரு நிமிடம்.",
+        "கொஞ்சம் இருங்கள், பார்த்துச் சொல்கிறேன்.",
+        "ஒரு நொடி, பார்க்கிறேன்.",
+        "சரி, இப்போதே பார்க்கிறேன்.",
+        "ஒரு நிமிடம் கொடுங்கள், தேடுகிறேன்.",
+        "இருங்கள், இப்போது சரிபார்க்கிறேன்.",
+        "கொஞ்சம் நேரம் கொடுங்கள், பார்க்கிறேன்.",
+        "என்ன கிடைக்கிறது என்று பார்க்கிறேன்.",
+        "ஒரு கணம், சரிபார்த்துக் கொண்டிருக்கிறேன்.",
+        "ஆமா, இப்போதே பார்க்கிறேன்.",
+    ],
+}
+
+
+def lookup_filler_for(code: str, index: int = 0) -> str:
+    """What to say when an ordinary turn is taking long enough to feel dead."""
+    variants = LOOKUP_FILLERS.get(code) or LOOKUP_FILLERS["en-IN"]
+    return variants[index % len(variants)]
 
 
 def acknowledgement_for(code: str, index: int = 0) -> str:

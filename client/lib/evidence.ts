@@ -8,7 +8,8 @@ export type SourceType =
   | "commit"
   | "pr"
   | "incident"
-  | "screen";
+  | "screen"
+  | "call";
 
 export type Evidence = {
   id: string;
@@ -48,6 +49,7 @@ export const SOURCE_ICON: Record<SourceType, string> = {
   pr: "🔃",
   incident: "🚨",
   screen: "🖥️",
+  call: "📞",
 };
 
 export const CITATION_RE = /\[(ev_[0-9a-f]+)\]/g;

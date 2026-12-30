@@ -22,9 +22,11 @@ from app.models import (
     CustomDoc,
     ExternalConnection,
     JiraConnection,
+    Meeting,
     Repo,
     RepoStatus,
     SlackInstallation,
+    TranscriptEntry,
 )
 
 
@@ -60,6 +62,11 @@ def _groups() -> list[SourceGroup]:
     return [
         SourceGroup("github", "GitHub", ["search_code", "trace_symbol", "find_usages", "read_file", "explain_why"], default_enabled=True),
         SourceGroup("custom_docs", "Custom docs", ["search_custom_docs"], default_enabled=True),
+        # The workspace's own earlier calls. Default-on because there is
+        # nothing to connect — it is a record this product already keeps —
+        # but `available` still gates it, so a workspace that has never
+        # had a call is not offered a memory it does not have.
+        SourceGroup("past_calls", "Past calls", ["search_past_calls"], default_enabled=True),
         SourceGroup("slack", "Slack", ["search_slack"]),
         SourceGroup("jira", "Jira", ["search_jira"]),
         SourceGroup("notion", "Notion", ["search_notion"]),
@@ -96,6 +103,17 @@ async def source_groups(session: AsyncSession, workspace_id: str) -> list[Source
     groups["custom_docs"].available = bool(docs)
     groups["custom_docs"].detail = (
         f"{len(docs)} document{'s' if len(docs) != 1 else ''}" if docs else "nothing uploaded yet"
+    )
+
+    past_call_lines = (await session.execute(
+        select(TranscriptEntry.id)
+        .join(Meeting, Meeting.id == TranscriptEntry.meeting_id)
+        .where(Meeting.workspace_id == workspace_id)
+        .limit(1)
+    )).first()
+    groups["past_calls"].available = past_call_lines is not None
+    groups["past_calls"].detail = (
+        "earlier calls transcribed" if past_call_lines is not None else "no earlier calls yet"
     )
 
     slack = (await session.execute(

@@ -87,6 +87,27 @@ async def create_db_and_tables() -> None:
         await conn.execute(text(
             "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS enabled_sources JSONB"
         ))
+        # A DATA migration, not a schema one, and the only one here.
+        #
+        # enabled_sources is a frozen snapshot of the source toggles as they
+        # stood when a call was set up, so a source group added LATER can
+        # never appear in it — and null (meaning "use the defaults") is not
+        # what these rows hold. The effect was found live through /dev/ask:
+        # every call created before the past_calls group existed had
+        # cross-call memory silently switched off, with the agent honestly
+        # reporting it had no access to call history on a workspace that had
+        # plenty.
+        #
+        # Appending is right specifically because the group is default-on and
+        # was never OFFERED to these calls: nobody disabled it, it did not
+        # exist. That reasoning does NOT generalise to an opt-in source, and
+        # a stored list still cannot distinguish "turned off" from "did not
+        # exist yet" — see TODOS.md's known defects for the general case.
+        await conn.execute(text(
+            "UPDATE meetings SET enabled_sources = enabled_sources || '[\"past_calls\"]'::jsonb "
+            "WHERE enabled_sources IS NOT NULL "
+            "AND NOT (enabled_sources @> '[\"past_calls\"]'::jsonb)"
+        ))
         # Existing workspaces predate the distinction. Backfilled as
         # individual rather than team: a workspace nobody was ever invited
         # to IS an individual one, and defaulting the other way would

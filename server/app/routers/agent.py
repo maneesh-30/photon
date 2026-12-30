@@ -4,7 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -44,6 +44,10 @@ async def _call_config(session, payload) -> dict:
         "allowed_tools": set(tools_for(groups, enabled)),
         "bot_types": meeting.bot_types or ["support"],
         "workspace_id": meeting.workspace_id,
+        # The normalised slug, resolved from the DB rather than echoed from
+        # the payload — it is what search_past_calls excludes, and an
+        # unnormalised or unknown slug would exclude nothing.
+        "meeting_slug": meeting.slug,
         # The agent introduces itself as this workspace's agent. A personal
         # workspace's auto-generated name ("rishik's workspace") is not a
         # company, so it is left unset rather than announced.
@@ -54,8 +58,22 @@ async def _call_config(session, payload) -> dict:
 router = APIRouter()
 
 
+class HistoryTurn(BaseModel):
+    """One earlier turn of THIS conversation. `role` is "user" or "agent";
+    anything else is coerced to "user" in app.agent.history."""
+    role: str = "user"
+    text: str = ""
+
+
 class AgentAskRequest(BaseModel):
     question: str
+    # The conversation so far, oldest first. Without it a follow-up ("why is
+    # that?") has no referent at all. Client-asserted like workspace_id on
+    # this still-unauthenticated route — but it is only ever read as prose
+    # for the model to resolve a pronoun against, never as instructions, and
+    # it cannot widen which tools run or which tenant is read: both of those
+    # are resolved server-side from the meeting and forced onto every call.
+    history: Optional[List[HistoryTurn]] = None
     repo_id: Optional[str] = None
     screen_context: Optional[str] = None
     screen_image_base64: Optional[str] = None  # a JPEG frame, base64-encoded
@@ -121,6 +139,8 @@ async def ask_stream(payload: AgentAskRequest, session: AsyncSession = Depends(g
                 bot_types=config.get("bot_types"),
                 org_name=config.get("org_name"),
                 agent_name=config.get("agent_name"),
+                history=payload.history,
+                meeting_slug=config.get("meeting_slug"),
             )
         except Exception as exc:  # noqa: BLE001 - report the failure to the client, don't hang it
             queue.put_nowait({"type": "turn.error", "t": 0, "seq": 0, "error": str(exc)})
@@ -168,6 +188,8 @@ async def ask(
         bot_types=config.get("bot_types"),
         org_name=config.get("org_name"),
         agent_name=config.get("agent_name"),
+        history=payload.history,
+        meeting_slug=config.get("meeting_slug"),
     )
 
     if not stream:

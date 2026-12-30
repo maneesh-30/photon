@@ -15,6 +15,7 @@ call to answer a greeting.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -31,9 +32,10 @@ from language import (
     acknowledgement_for,
     detect_language,
     greeting_for,
+    lookup_filler_for,
 )
 from small_talk import Turn, classify
-from speech import for_speech
+from speech import for_speech, with_thinking_sound
 
 log = structlog.get_logger()
 
@@ -73,8 +75,45 @@ SCREEN_FRAME_TTL_SECONDS = 30.0
 # use romanises Indic speech, which defeats script detection.
 REPLY_LANGUAGE = os.environ.get("AGENT_REPLY_LANGUAGE", "auto").strip()
 
+# How many earlier turns ride along with each question. Six is three
+# exchanges, which covers the follow-up chains that actually happen on a
+# call ("why is that?" -> "and for the other one?") without turning every
+# turn's prompt into a transcript — the history block is input tokens on
+# the critical path, and an old turn is a weaker referent than a recent one.
+HISTORY_TURNS = 6
+
+# How long the caller may sit in silence before the agent says something.
+#
+# A turn is ~2.1-2.9s of plan + tools + compose, and all of it is silent. On a
+# call that reads as the agent having missed the question, so people repeat
+# themselves and then talk over the answer. Every voice-agent guide says the
+# same thing in different words — LiveKit's own example puts it as "before a
+# tool call that takes a moment, give a brief spoken acknowledgment first so
+# there's no dead air".
+#
+# 1.5s. A normal turn is ~2.5-3.5s, so this fires on most of them — which is
+# the intent: the silence is what reads as the agent having missed the
+# question. Raise it toward 2.5s if that proves chatty on a real call, or set
+# AGENT_ACK_AFTER_SECONDS=0 to switch it off.
+#
+# It does NOT make the answer later: the filler is spoken while the brain-api
+# call is still in flight, not before it starts.
+ACK_AFTER_SECONDS = float(os.environ.get("AGENT_ACK_AFTER_SECONDS", "1.5"))
+
+# Once "checking, one moment" has been said, hold the answer briefly rather
+# than letting it tread on the heels of the filler. LiveKit queues speech, so
+# the two can never overlap — but an answer enqueued in the same instant reads
+# as one run-on sentence ("checking one moment it runs on Postgres"), which is
+# worse than the silence the filler was there to fill. If the filler is still
+# playing this costs nothing at all, since the answer was going to wait anyway.
+POST_FILLER_PAUSE_SECONDS = float(os.environ.get("AGENT_POST_FILLER_PAUSE", "1.0"))
+
+
 @dataclass
 class TurnState:
+    # Written since Phase 4 and, until conversation memory existed, never
+    # read — which is exactly why a follow-up had no referent. `history()`
+    # below is now the only reader, and the brain-api the only consumer.
     transcript: list[dict] = field(default_factory=list)
     latest_screen_frame: bytes | None = None
     latest_screen_frame_at: float = 0.0
@@ -87,6 +126,29 @@ class TurnState:
     # through its variants rather than repeating one line every time
     # somebody asks about their screen.
     visual_turns: int = 0
+    # Rotates the no-dead-air filler, for the same reason visual_turns
+    # rotates the visual one: hearing the identical phrase every slow turn is
+    # worse than the silence it replaces.
+    filler_turns: int = 0
+    # Rotates the thinking sound ("Hmm,", "Ah,", …) so it neither repeats nor
+    # lands on every single turn.
+    spoken_turns: int = 0
+    # When the last "checking, one moment" was spoken, so the answer can be
+    # held relative to IT rather than for a flat delay after it arrives.
+    filler_spoken_at: float = 0.0
+
+    def history(self, limit: int = HISTORY_TURNS) -> list[dict]:
+        """The conversation so far, oldest last, in the brain-api's shape.
+
+        Every speaker's lines, not just the one now asking: on a multi-party
+        call the referent of "why is that?" is frequently something a
+        COLLEAGUE said, and a per-speaker history would drop precisely the
+        line being referred to.
+
+        The agent's own replies are included, and they matter more than the
+        questions do — "is that documented?" refers to what was ANSWERED.
+        """
+        return [{"role": t["role"], "text": t["text"]} for t in self.transcript[-limit:]]
 
 
 class Orchestrator:
@@ -135,12 +197,20 @@ class Orchestrator:
             return
 
         speaker_name = self.state.names.get(speaker_id, speaker_id)
-        self.state.transcript.append({"speaker_id": speaker_id, "text": text, "ts": time.time()})
+        # Read BEFORE this utterance is appended: history means the turns
+        # BEFORE this one. Included, it would hand the model the question it
+        # is already being asked, as though it were its own antecedent.
+        history = self.state.history()
+        self.state.transcript.append(
+            {"role": "user", "speaker_id": speaker_id, "text": text, "ts": time.time()}
+        )
         log.info("orchestrator.speech_finalized", speaker_id=speaker_id, text=text)
 
         await self._record_transcript("human", speaker_name, text, speaker_id)
 
-        await self._handle_turn(self._wake_word.sub("", text.strip(), count=1).strip() or text)
+        await self._handle_turn(
+            self._wake_word.sub("", text.strip(), count=1).strip() or text, history=history
+        )
 
     async def _record_transcript(
         self, role: str, speaker_name: str, text: str, speaker_identity: str | None = None
@@ -236,13 +306,46 @@ class Orchestrator:
         # record of what was asked and answered, and "one moment" is neither.
         log.info("orchestrator.ack_spoken", language=language, text=text)
 
+    async def _filler_if_slow(self, language: str, answered: "asyncio.Event") -> bool:
+        """Say something if the answer has not arrived in ACK_AFTER_SECONDS.
+
+        Waits on the answer rather than sleeping blindly, so a fast turn
+        cancels this before it ever speaks. The is_set() check after the
+        timeout closes the last sliver of race — an answer landing in the
+        moment between the timeout firing and this line would otherwise be
+        followed by a "one sec" for a question already answered.
+        """
+        if ACK_AFTER_SECONDS <= 0:
+            return False
+        try:
+            await asyncio.wait_for(answered.wait(), timeout=ACK_AFTER_SECONDS)
+            return False
+        except asyncio.TimeoutError:
+            pass
+        if answered.is_set():
+            return False
+        text = lookup_filler_for(language, self.state.filler_turns)
+        self.state.filler_turns += 1
+        try:
+            await self.adapter.speak(text, language=language)
+        except Exception as exc:  # noqa: BLE001 - a filler must never cost the answer
+            log.warning("orchestrator.filler_failed", error=str(exc))
+            return False
+        self.state.filler_spoken_at = time.time()
+        log.info("orchestrator.filler_spoken", language=language, text=text)
+        return True
+
     def _language_for(self, question: str) -> str:
         if REPLY_LANGUAGE != "auto":
             return REPLY_LANGUAGE
         return detect_language(question, default=DEFAULT_LANGUAGE)
 
-    async def _handle_turn(self, question: str) -> None:
+    async def _handle_turn(self, question: str, history: list[dict] | None = None) -> None:
         language = self._language_for(question)
+        # Defaulting to the current state is for callers that drive a turn
+        # directly (the tests, and the synthetic-speech harness) rather than
+        # through on_speech; the live path always passes it explicitly.
+        history = self.state.history() if history is None else history
 
         intent = classify(question)
         if intent is not Turn.ANSWER:
@@ -258,15 +361,43 @@ class Orchestrator:
             screen_image_b64 = base64.b64encode(self.state.latest_screen_frame).decode()
             await self._acknowledge(language)
 
+        # The vision path already said something out loud before starting its
+        # extra ~1.3s of work, so a second filler on top would just be the
+        # agent talking to itself.
+        answered = asyncio.Event()
+        filler = (
+            asyncio.create_task(self._filler_if_slow(language, answered))
+            if screen_image_b64 is None
+            else None
+        )
         try:
-            result = await self._ask_brain(question, screen_image_b64, language)
+            result = await self._ask_brain(question, screen_image_b64, language, history)
         except Exception as exc:  # noqa: BLE001 - a brain-api hiccup must not take the call down
             log.error("orchestrator.brain_api_error", error=str(exc))
+            answered.set()
+            if filler is not None:
+                await filler  # reaped on the failure path too, not just the happy one
             await self._publish({"type": "turn.error", "error": str(exc)})
             await self.adapter.speak(
                 "Sorry, I couldn't reach my knowledge base just now — could you ask again in a moment?"
             )
             return
+
+        answered.set()
+        filler_spoke = False
+        if filler is not None:
+            # Awaiting rather than cancelling: if it is mid-speak, letting it
+            # finish keeps the filler and the answer in order. It returns
+            # immediately in every other case.
+            filler_spoke = await filler
+        if filler_spoke:
+            # Measured from when the filler was SPOKEN, not from now. A turn
+            # that came back three seconds after the filler already has its
+            # gap; sleeping a flat second there would delay the answer for no
+            # reason. This only ever waits out the remainder.
+            remaining = POST_FILLER_PAUSE_SECONDS - (time.time() - self.state.filler_spoken_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
 
         if result is None:
             log.warning("orchestrator.no_turn_done_event", question=question)
@@ -279,8 +410,21 @@ class Orchestrator:
             # already went to the browser with every marker intact, so the
             # evidence chips are unaffected.
             spoken = for_speech(answer)
+            # The SPOKEN form goes into memory, not the marked-up one: an
+            # [ev_xxx] id is only valid for the turn that produced it, and a
+            # remembered one would be reused this turn where it names nothing
+            # (app.agent.history strips them server-side too — this just
+            # means the wire never carries them in the first place).
+            self.state.transcript.append(
+                {"role": "agent", "speaker_id": self.agent_name, "text": spoken, "ts": time.time()}
+            )
             await self._record_transcript("agent", self.agent_name, spoken)
-            await self.adapter.speak(spoken, language=language)
+            # The sound is added last, to the spoken copy only — the
+            # transcript and the browser both keep the clean answer.
+            await self.adapter.speak(
+                with_thinking_sound(spoken, language, self.state.spoken_turns), language=language
+            )
+            self.state.spoken_turns += 1
         else:
             log.warning("orchestrator.empty_answer", question=question, result=result)
 
@@ -308,7 +452,11 @@ class Orchestrator:
             await self.adapter.speak(answer, language=language)
 
     async def _ask_brain(
-        self, question: str, screen_image_b64: str | None, language: str = DEFAULT_LANGUAGE
+        self,
+        question: str,
+        screen_image_b64: str | None,
+        language: str = DEFAULT_LANGUAGE,
+        history: list[dict] | None = None,
     ) -> dict | None:
         """Stream one turn from the brain-api, forwarding every trace event
         into the room as it arrives, and return the final answer.
@@ -333,6 +481,7 @@ class Orchestrator:
                 "screen_image_base64": screen_image_b64,
                 "language": language,
                 "meeting_slug": self.meeting_slug,
+                "history": history or [],
             },
         ) as response:
             response.raise_for_status()

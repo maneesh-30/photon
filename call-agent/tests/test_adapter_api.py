@@ -48,3 +48,32 @@ def test_stream_creation_is_inside_the_try_block():
     guarded = [c for t in ast.walk(pump) if isinstance(t, ast.Try) for c in _from_track_calls(t)]
     assert len(guarded) == len(list(_from_track_calls(pump))), \
         "VideoStream.from_track() must be created inside the try, so a failure is logged"
+
+
+def test_endpointing_gives_a_hesitating_speaker_room_to_finish():
+    """A live call truncated "Oh, why do you" mid-sentence at the stock 2.5s
+    max_delay, and the agent answered the fragment.
+
+    max_delay only applies when the turn detector believes the caller is
+    NOT finished, so raising it costs nothing on fluent speech — it buys
+    time exactly where the alternative is answering half a question.
+    """
+    from adapters.livekit_adapter import _ENDPOINTING
+
+    assert _ENDPOINTING["max_delay"] >= 4.0, "too short; this is what truncated a real question"
+    assert _ENDPOINTING["min_delay"] <= 0.3, "a finished sentence should not wait on a live call"
+    assert _ENDPOINTING["min_delay"] < _ENDPOINTING["max_delay"]
+
+
+def test_endpointing_options_are_honoured_by_the_installed_sdk():
+    """Guards against the config being silently ignored — the deprecated
+    min/max_endpointing_delay kwargs are a different API from
+    turn_handling={"endpointing": ...}, and passing the wrong one fails
+    quietly."""
+    from livekit.agents.voice.turn import _resolve_endpointing
+
+    from adapters.livekit_adapter import _ENDPOINTING
+
+    resolved = _resolve_endpointing(dict(_ENDPOINTING))
+    assert resolved["min_delay"] == _ENDPOINTING["min_delay"]
+    assert resolved["max_delay"] == _ENDPOINTING["max_delay"]

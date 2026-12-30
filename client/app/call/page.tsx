@@ -26,6 +26,11 @@ const BRAIN_API_URL = process.env.NEXT_PUBLIC_BRAIN_API_URL || "http://localhost
 
 type ConnState = "idle" | "connecting" | "connected" | "error";
 type Turn = { role: "user" | "agent"; question?: string; result?: AgentAnswer };
+
+// Matches call-agent/orchestrator.py's HISTORY_TURNS. Three exchanges is
+// enough for the follow-up chains people actually type, and every extra
+// turn is input tokens on the critical path of the answer.
+const HISTORY_TURNS = 6;
 // The trace tab is not in the strip: it is reached from the overflow menu, so
 // a live support call is not fronted by a debugging view.
 type Tab = "ask" | "chat" | "code" | "trace";
@@ -216,6 +221,18 @@ export default function CallPage() {
     const question = textInput.trim();
     if (!question || textBusy) return;
     setTextInput("");
+    // Read from the turns rendered on screen, before this question joins
+    // them — history means the turns BEFORE this one. Both the text turns
+    // and the voice ones are in here, so a question typed after a spoken
+    // exchange still resolves against what was said aloud.
+    const history = turns
+      .map((t) =>
+        t.role === "user"
+          ? { role: "user", text: t.question ?? "" }
+          : { role: "agent", text: t.result?.answer ?? "" }
+      )
+      .filter((t) => t.text)
+      .slice(-HISTORY_TURNS);
     setTurns((prev) => [...prev, { role: "user", question }, { role: "agent" }]);
     setTextBusy(true);
 
@@ -258,7 +275,7 @@ export default function CallPage() {
       const res = await fetch(`${BRAIN_API_URL}/api/agent/ask/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "1" },
-        body: JSON.stringify({ question, workspace_id, meeting_slug }),
+        body: JSON.stringify({ question, workspace_id, meeting_slug, history }),
       });
       if (!res.ok || !res.body) throw new Error(`brain-api returned ${res.status}`);
 
@@ -297,7 +314,7 @@ export default function CallPage() {
     } finally {
       setTextBusy(false);
     }
-  }, [textInput, textBusy, onTraceEvent, meetingCode]);
+  }, [textInput, textBusy, onTraceEvent, meetingCode, turns]);
 
   // Fires once: connect() is async, so this never updates state
   // synchronously from the effect body.

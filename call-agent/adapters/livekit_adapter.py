@@ -79,6 +79,27 @@ _SCREEN_FRAME_INTERVAL_IDLE = 1.0 / 0.3  # ~0.3 fps otherwise
 _SCREEN_FRAME_MAX_DIM = 1024
 
 
+# Endpointing decides when a caller has finished speaking. The two delays
+# apply to DIFFERENT cases, which is what makes raising the max cheap:
+# when the turn detector is confident the sentence ended, the turn commits
+# after `min_delay`; `max_delay` only applies when the detector thinks the
+# caller is NOT finished and is waiting for them to continue.
+#
+# The stock 2.5s max truncated a real question on a live call. The caller
+# said "Oh, why do you", paused to think, and the turn committed
+# mid-sentence with an end-of-turn probability of 0.096 against a 0.56
+# threshold — the detector KNEW they were not done and cut them off
+# anyway. The agent then answered the fragment, which to the person on the
+# call is indistinguishable from the agent not listening.
+#
+# So the max is raised to give a hesitating speaker room to finish. It
+# costs nothing on fluent speech (that commits at `min_delay`) and only
+# spends time in the case where the alternative is answering half a
+# question. The min is lowered slightly because a confidently-finished
+# sentence should not wait at all on a live call.
+_ENDPOINTING = {"min_delay": 0.25, "max_delay": 6.0}
+
+
 class _InterceptAgent(agents.Agent):
     """Every turn is handed to the orchestrator via on_speech; StopResponse
     always prevents LiveKit's own (unconfigured) LLM node from also trying
@@ -155,7 +176,33 @@ class LiveKitAdapter:
             stt=self._build_stt(),
             tts=self._tts,
             vad=silero.VAD.load(),
+            # Endpointing decides when a caller has finished speaking.
+            #
+            # The two delays apply to DIFFERENT cases, which is what makes
+            # this cheap. When the turn detector is confident the sentence
+            # ended, the turn commits after `min_delay`. `max_delay` only
+            # applies when the detector thinks the caller is NOT finished
+            # and is waiting for them to continue.
+            #
+            # The stock 2.5s max truncated a real question live: the caller
+            # said "Oh, why do you", paused to think, and the turn committed
+            # mid-sentence with an end-of-turn probability of 0.096 against
+            # a 0.56 threshold — the model KNEW they were not done and cut
+            # them off anyway. The agent then answered the fragment, which
+            # reads as the agent not listening.
+            #
+            # So `max_delay` is raised to give a hesitating speaker room to
+            # finish. It costs nothing on fluent speech (that path commits
+            # at `min_delay`) and only spends time in the case where the
+            # alternative is answering half a question. `min_delay` is
+            # lowered a little because a confidently-finished sentence
+            # should not wait at all on a live call.
+            turn_handling={"endpointing": _ENDPOINTING},
         )
+        # Logged because a wrong endpointing value is invisible otherwise:
+        # it shows up as the agent answering half a question, which reads
+        # as a model problem rather than a timing one.
+        log.info("livekit_adapter.endpointing", **_ENDPOINTING)
         agent = _InterceptAgent(self._callbacks, speaker_id_fn=self._current_speaker_id)
 
         self._ctx.room.on("track_subscribed", self._on_track_subscribed)
