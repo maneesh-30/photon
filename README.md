@@ -1,5 +1,7 @@
 # Photon
 
+> Maintained by maneesh-30.
+
 **Company brain + live call support agent.** Photon indexes a company's
 code, docs, tickets, Slack, Jira and other sources, then answers support
 questions — over a web console or a real live voice call — grounded
