@@ -151,6 +151,202 @@ class WorkspaceRead(SQLModel):
 # what's visible, and by tasks/ingestion.py to know which installation's
 # token to mint for cloning. See app/services/github_app_auth.py.
 
+class ConnectionScope(str, Enum):
+    """Who a connected source belongs to.
+
+    WORKSPACE — shared: every member's questions may draw on it.
+    USER      — private to the person who connected it. On a call it is
+                only used for turns attributed to that person (see the
+                speaker-identity plumbing), never for everyone.
+    """
+    WORKSPACE = "workspace"
+    USER = "user"
+
+
+# ─── Slack ────────────────────────────────────────────────────────────────
+
+
+class SlackInstallation(SQLModel, table=True):
+    """One Slack workspace connected to one Photon workspace."""
+    __tablename__ = "slack_installations"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    scope: ConnectionScope = ConnectionScope.WORKSPACE
+    owner_user_id: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    team_id: str = Field(sa_column=Column(String, nullable=False, index=True))
+    team_name: str
+    # Fernet-encrypted; never returned by any endpoint. A bot token reads
+    # every channel the app was added to, so it does not sit in plain text.
+    bot_token_encrypted: str
+    bot_user_id: Optional[str] = None
+    installed_by: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    last_synced_at: Optional[datetime] = None
+
+
+class SlackChannel(SQLModel, table=True):
+    """A channel the workspace chose to index. Selection is explicit:
+    connecting Slack must not silently ingest every channel a bot can see,
+    including ones people forgot it was in."""
+    __tablename__ = "slack_channels"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    installation_id: str = Field(sa_column=Column(String, ForeignKey("slack_installations.id", ondelete="CASCADE"), nullable=False, index=True))
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    channel_id: str
+    name: str
+    is_private: bool = False
+    selected: bool = True
+    message_count: int = 0
+    last_synced_at: Optional[datetime] = None
+
+
+class SlackInstallationRead(SQLModel):
+    id: str
+    team_id: str
+    team_name: str
+    scope: ConnectionScope
+    created_at: datetime
+    last_synced_at: Optional[datetime]
+
+
+# ─── Jira ─────────────────────────────────────────────────────────────────
+
+
+class JiraConnection(SQLModel, table=True):
+    """A connected Jira site.
+
+    Authenticated with an API token rather than OAuth 3LO, deliberately:
+    Atlassian's OAuth needs a registered app with an HTTPS callback, which
+    is the same wall Slack hit. An API token is created by any user from
+    their own Atlassian account in under a minute and works on localhost —
+    and it carries exactly that user's permissions, so it cannot see more
+    of Jira than the person who created it can.
+    """
+    __tablename__ = "jira_connections"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    scope: ConnectionScope = ConnectionScope.WORKSPACE
+    owner_user_id: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    # e.g. https://acme.atlassian.net
+    site_url: str
+    # The Atlassian account the token belongs to; also the Basic-auth user.
+    account_email: str
+    api_token_encrypted: str
+    display_name: Optional[str] = None
+    connected_by: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    last_synced_at: Optional[datetime] = None
+
+
+class JiraProject(SQLModel, table=True):
+    """A project chosen for indexing. Explicit, like Slack channels: a Jira
+    site can hold dozens of projects that have nothing to do with support."""
+    __tablename__ = "jira_projects"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    connection_id: str = Field(sa_column=Column(String, ForeignKey("jira_connections.id", ondelete="CASCADE"), nullable=False, index=True))
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    project_key: str
+    name: str
+    selected: bool = True
+    issue_count: int = 0
+    last_synced_at: Optional[datetime] = None
+
+
+class JiraConnectionRead(SQLModel):
+    id: str
+    site_url: str
+    account_email: str
+    display_name: Optional[str]
+    scope: ConnectionScope
+    created_at: datetime
+    last_synced_at: Optional[datetime]
+
+
+# ─── Generic external connectors (Linear, Notion, Datadog, …) ─────────────
+# Slack and Jira each got their own table because each has real structure
+# worth modelling (channels with history; projects with issues). Everything
+# after them shares one shape — credentials, a set of selectable resources,
+# a sync cursor — so it gets one table and a per-provider adapter instead of
+# a new table, router and migration per vendor.
+
+
+class ConnectorProvider(str, Enum):
+    LINEAR = "linear"
+    NOTION = "notion"
+    DATADOG = "datadog"
+    # Not a vendor: documents the customer uploads directly (business flows,
+    # runbooks, operations notes). Stored and searched through exactly the
+    # same path as a connector, so it needs no separate retrieval code.
+    CUSTOM_DOCS = "custom_docs"
+
+
+class CustomDoc(SQLModel, table=True):
+    """A document uploaded for context — the things that live in a Google
+    Doc or someone's head rather than in a repo or a ticket."""
+    __tablename__ = "custom_docs"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    title: str
+    filename: Optional[str] = None
+    size_bytes: int = 0
+    chunk_count: int = 0
+    uploaded_by: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class CustomDocRead(SQLModel):
+    id: str
+    title: str
+    filename: Optional[str]
+    size_bytes: int
+    chunk_count: int
+    created_at: datetime
+
+
+class ExternalConnection(SQLModel, table=True):
+    __tablename__ = "external_connections"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    provider: ConnectorProvider
+    scope: ConnectionScope = ConnectionScope.WORKSPACE
+    owner_user_id: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    display_name: Optional[str] = None
+    # Fernet-encrypted JSON: every provider needs a different set of secrets
+    # (one key, two keys, a token plus a site), and a column per vendor
+    # secret would be a migration per vendor.
+    credentials_encrypted: str = ""
+    # Non-secret settings (Datadog site, Notion page filters). Plain JSON so
+    # it is inspectable without decrypting anything.
+    config: dict = Field(default_factory=dict, sa_column=Column(JSON))
+    connected_by: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    last_synced_at: Optional[datetime] = None
+
+
+class ConnectorResource(SQLModel, table=True):
+    """A selectable unit inside a connection — a Linear team, a Notion
+    database, a Datadog monitor tag. Selection is explicit for every
+    provider, same as Slack channels and Jira projects."""
+    __tablename__ = "connector_resources"
+    id: Optional[str] = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True)
+    connection_id: str = Field(sa_column=Column(String, ForeignKey("external_connections.id", ondelete="CASCADE"), nullable=False, index=True))
+    workspace_id: str = Field(sa_column=Column(String, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True))
+    resource_id: str
+    name: str
+    selected: bool = True
+    item_count: int = 0
+    last_synced_at: Optional[datetime] = None
+
+
+class ExternalConnectionRead(SQLModel):
+    id: str
+    provider: ConnectorProvider
+    scope: ConnectionScope
+    display_name: Optional[str]
+    created_at: datetime
+    last_synced_at: Optional[datetime]
+
+
 # ─── Meetings ─────────────────────────────────────────────────────────────
 
 
@@ -211,18 +407,6 @@ class TranscriptEntryCreate(SQLModel):
     speaker_name: str
     speaker_identity: Optional[str] = None
     text: str
-
-
-class ConnectionScope(str, Enum):
-    """Who a connected source belongs to.
-
-    WORKSPACE — shared: every member's questions may draw on it.
-    USER      — private to the person who connected it. On a call it is
-                only used for turns attributed to that person (see the
-                speaker-identity plumbing), never for everyone.
-    """
-    WORKSPACE = "workspace"
-    USER = "user"
 
 
 class GitHubInstallation(SQLModel, table=True):

@@ -149,6 +149,158 @@ derives access from the App's PERMISSIONS, not from OAuth scopes, so
 `scope=user:email` in the authorize URL buys nothing and the call fails
 for any user with a private email — which is the GitHub default.
 
+## Linear, Notion, Datadog — one generic connector instead of three more
+
+Slack and Jira each earned a bespoke table and router: each has real
+structure worth modelling (channels with history; projects with issues).
+These three share one shape — credentials in, resources listed, resources
+selected, sync queued — so they share ONE table
+(`external_connections` + `connector_resources`), ONE router and ONE Celery
+task. **A new provider is a module in `app/services/connectors/`, not
+another table, router and migration.**
+
+- Credentials live in a single Fernet-encrypted JSON blob: every provider
+  needs a different set of secrets (one key, two keys, a token plus a
+  site), and a column per vendor secret is a migration per vendor.
+- Non-secret settings (Datadog's site) sit in a plain `config` JSON so they
+  are inspectable without decrypting anything.
+- `GET /providers` publishes what each one asks for, so the UI renders the
+  right form and the API rejects a half-filled one *before* calling the
+  vendor.
+- One Qdrant collection filtered by `workspace_id` AND `provider` inside
+  the query — a collection per vendor per tenant multiplies without bound
+  for no retrieval benefit.
+
+**Per-provider decisions that are not obvious:**
+- **Linear** — personal API key, GraphQL. Comments are indexed with the
+  issue: "we decided not to fix this because…" lives in a comment and
+  nowhere else.
+- **Notion** — internal integration token. Its permission model is the
+  trap: an integration sees NOTHING until a page is explicitly shared with
+  it, so "connected but empty" is the normal first state. The resources
+  endpoint returns an explicit note saying so, because otherwise it reads
+  as a broken integration when it is working exactly as Notion intends.
+  Block flattening is depth-limited — pages nest arbitrarily and a runaway
+  recursion would issue thousands of calls for text nobody reads.
+- **Datadog** — API key + application key + SITE. Datadog is
+  region-partitioned and the wrong host 403s, which looks exactly like a
+  bad key, so site is part of the config rather than a guess. Indexes
+  monitors and incidents, NOT metrics or raw logs: "is something on fire
+  right now, and is it this?" is answerable from a monitor's name, message
+  and state; time-series do not embed usefully and raw logs are expensive
+  noise. A 403 on incidents is swallowed — Incident Management is a
+  separate product and not having it is normal, not a sync failure.
+
+`search_linear` / `search_notion` / `search_datadog` have **no seed
+fallback** (same reasoning as `search_jira`): with no fixture equivalent, a
+fallback would make a broken connection indistinguishable from a working
+one. 17 tools registered now; eval held at 13-15/16, the two flags being
+the known S2 tool-count threshold and the S3 empty-plan flake, not a new
+regression from the larger tool list.
+
+**Verified live**: `/providers` reports each form, a half-filled Datadog
+form is rejected with 422 before any vendor call, a bad Linear key is
+rejected with a real 400 from Linear's own API, and all three tools return
+a clear "not connected" rather than fixture data.
+
+## Jira — connected by API token, not OAuth
+
+Same wall as Slack's public distribution: Atlassian's OAuth 3LO needs a
+registered app with an HTTPS callback. An **API token** is created by any
+user from their own Atlassian account in a minute, works on localhost, and
+carries exactly that user's permissions — so the connection can never see
+more of Jira than the person who made it.
+
+- `POST /api/integrations/jira` verifies credentials against
+  `/rest/api/3/myself` **before storing them**: an unverified token fails
+  later, in a background sync, where nobody is watching. Token is Fernet-
+  encrypted like Slack's.
+- Projects are chosen explicitly — a Jira site holds plenty of projects
+  that have nothing to do with support.
+- Sync is incremental via JQL `updated >= …`; point ids are
+  `uuid5(workspace:issue_key)` so an updated ticket REPLACES its old copy
+  rather than leaving a stale one the agent could still cite.
+- Descriptions and comments arrive as Atlassian Document Format (a nested
+  node tree, not text); `_plain_text()` walks it for the text nodes.
+- Only summary/description/status/assignee/comments are indexed. A Jira
+  issue carries a lot of workflow metadata nobody asks support questions
+  about, and embedding it dilutes the text that matters.
+
+**`search_jira` has NO seed fallback**, deliberately unlike `search_slack`:
+the demo corpus already exposes `tickets.jsonl` through `search_tickets`,
+so a fallback here would serve fixture data under a Jira label and make it
+impossible to tell whether a real connection works. A workspace with no
+Jira gets a clear "nothing connected" note instead.
+
+14 tools registered; eval unaffected (15-16/16, within the known variance).
+
+## Slack — the first connector where the tools stop being fixtures
+
+Built first among the connectors because the S2 demo scenario depends on
+it: the Bangalore partner-rate reason exists ONLY in a Slack thread, so
+this is the source that makes `search_slack` real rather than seeded.
+
+**Setup**: `/dev/slack-app/new` renders a pre-filled app manifest. Slack has
+no server-to-server manifest exchange like GitHub's (their manifest API
+needs an app-configuration token created by hand), so this cannot be fully
+automatic — but it removes every chance to mistype a scope or redirect URL.
+Scopes are read-only (`channels:read/history`, `groups:read/history`,
+`users:read`, `team:read`); the agent never posts to Slack, which a
+reviewer approving the app can see. No event subscriptions: history is
+pulled on demand, so there is no public URL for Slack to call — which is
+also why this works on localhost.
+
+**Tokens are encrypted at rest** (`app/core/crypto.py`, Fernet keyed from
+`secret_key`). The GitHub App never needed this — it mints short-lived
+tokens from a private key — but Slack OAuth returns a long-lived bot token
+that reads every channel the app was added to. A read-only leak of one
+table would otherwise be a full read of a customer's Slack. Rotating
+`secret_key` invalidates stored tokens, and `decrypt()` returns "" rather
+than raising so the app says "reconnect Slack" instead of 500ing.
+
+**Ingestion** (`services/slack_sync.py` + `tasks/slack_ingest.py`):
+- Thread REPLIES are fetched, not just the channel timeline — the S2 answer
+  lives in a reply, not in the message that opened the thread.
+- Point ids are `uuid5(workspace:channel:ts)`, so a re-sync UPDATES a
+  message instead of duplicating it.
+- Incremental by `last_synced_at`: re-embedding unchanged text costs real
+  money.
+- 429s honour `Retry-After` — ignoring Slack's rate limits gets the app
+  throttled for everyone in the customer's workspace.
+- One collection with a `workspace_id` payload filter, not a collection per
+  tenant, and the filter is applied INSIDE the vector query: filtering
+  post-hoc would let one tenant's messages occupy the top-k and silently
+  starve another's.
+
+**Channel selection is explicit** — connecting Slack must not quietly index
+every channel a bot happens to be in. Deselecting stops future syncs but
+does not retroactively purge, so a mis-click cannot destroy history.
+
+**`search_slack` now prefers real data**, falling back to the seed corpus
+when a workspace has none indexed — which keeps the demo scenarios working
+on a fresh deployment and makes a just-connected-but-not-yet-synced
+workspace degrade to "nothing found" rather than an error. Real hits use
+the same `slack:#channel:ts` locator shape as the fixture, so the evidence
+panel, citation rules and verifier treat them identically.
+
+**`workspace_id` is forced by the loop, never planned** (`_WORKSPACE_ID_TOOLS`
+in `loop.py`, same pattern as `repo_id`) and is deliberately absent from the
+schema the planner sees: a hallucinated workspace id would be a
+cross-tenant read, not merely a wrong answer.
+
+**A real regression caught by the eval while doing this**: S1 dropped to
+0/3 on content. The planner had started calling `get_account_logs` ALONE,
+so the answer correctly reported "their endpoint returns 401" and never
+reached "because the signing secret was rotated on Aug 14" — right, and
+useless to the person on the call. The logs hold the SYMPTOM, the account
+record holds the CAUSE. Fixed with an explicit plan rule to call both for
+"why is <customer> broken", exactly like the earlier search_code +
+explain_why fix. Eval back to 16/16.
+
+**Not yet built**: the Slack UI (connect card, channel picker) — the
+backend, encryption, sync and tool are done and the endpoints degrade
+cleanly with a 503 until an app is created.
+
 ## Multi-party calls — poke to address, meeting codes, shared transcript
 
 Decided with the user: **poke by button AND wake word**, guests treated as
