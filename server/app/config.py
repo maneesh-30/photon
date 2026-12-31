@@ -1,7 +1,8 @@
 from __future__ import annotations
+import hashlib
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 
 class Settings(BaseSettings):
@@ -80,7 +81,6 @@ class Settings(BaseSettings):
     # faster than the careful 300-token one — so the frame stays at 1024px
     # and the prompt keeps its "do not guess outside the frame" wording.
     openrouter_vision_model: str = "google/gemini-3.5-flash-lite"
-
     # Comma-separated models OpenRouter tries, in order, when the one above is
     # busy. Free models are often busy, and then Photon cannot see the screen.
     openrouter_vision_fallbacks: str = ""
@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     # seconds to a spoken answer and eats into max_tokens. Leave off for models
     # that cannot switch it off (gemini-3.5-flash-lite).
     openrouter_disable_reasoning: bool = False
+
     # Voyage AI (embeddings)
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
     voyage_embedding_model: str = "voyage-code-3"
@@ -216,9 +217,19 @@ class Settings(BaseSettings):
     rerank_pool: int = 20
 
     # JWT
-    jwt_secret_key: str = Field(default="change-me-in-production-jwt-secret", alias="JWT_SECRET_KEY")
+    # Empty = made from SECRET_KEY, so there is one secret to set, not two.
+    jwt_secret_key: str = Field(default="", alias="JWT_SECRET_KEY")
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 10080  # 7 days
+
+    @model_validator(mode="after")
+    def _secrets_are_real(self) -> "Settings":
+        """Never sign logins with a key that anyone can read in this file."""
+        if self.app_env == "production" and self.secret_key in ("", "changeme"):
+            raise ValueError("Set SECRET_KEY before running in production")
+        if not self.jwt_secret_key:
+            self.jwt_secret_key = hashlib.sha256(f"login:{self.secret_key}".encode()).hexdigest()
+        return self
 
 
 @lru_cache
