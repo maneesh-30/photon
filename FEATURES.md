@@ -109,6 +109,17 @@ speaker. Members walk straight in; anyone else knocks and is admitted by
 someone already inside, verified server-side so a forwarded link cannot
 put a stranger in a live customer call.
 
+### Sums up the call
+
+Hang up and the call page shows every question asked out loud, the answer it
+got and the sources behind it. What Photon could not answer, or was not sure
+of, is listed separately as the follow-up list. It can be copied or downloaded
+as markdown, and the dashboard keeps the latest calls.
+
+It is built from what was said and cited, with no AI call, so it cannot add
+anything nobody said. Only members of the workspace can open it. Questions
+typed privately in the Ask panel are not in it.
+
 ### Sees the screen
 
 When someone shares their screen, Photon can read it — and answer about

@@ -49,6 +49,7 @@ record, and the ticket layer.
 - [x] Live evidence panel — citation chips, provenance strip, source cards
 - [x] Live trace panel — tool running now, latency per step
 - [x] Shared transcript per call, exportable as markdown
+- [x] Summary after each call — questions, answers, sources, what to follow up
 - [x] Text-input fallback if audio fails
 - [x] Per-call source selection and persona
 - [x] Refuses to join a call with no sources connected

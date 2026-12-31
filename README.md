@@ -33,6 +33,7 @@ than none.
 | **Speaks four languages** | English, Hindi, Telugu and Tamil, detected as people talk. |
 | **Whispers** | In someone else's meeting, it sends answers privately to your team only. |
 | **Remembers** | Follow-up questions work, and earlier calls can be cited. |
+| **Sums up the call** | Hang up and see every question, its answer and its sources, with what still needs a follow-up. |
 
 | Why does this exist? Every hop is shown | It reads the customer's screen |
 |---|---|
