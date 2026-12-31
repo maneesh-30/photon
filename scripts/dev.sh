@@ -51,6 +51,7 @@ step() { printf "\n${DIM}%s${OFF}\n" "$*"; }
 PAT_API="uvicorn app.main:app"
 PAT_CELERY="celery -A app.tasks.celery_app worker"
 PAT_NEXT="next dev"
+# Matches the restart loop as well, so stopping ends both.
 PAT_AGENT="worker.py dev"
 PAT_NGROK="ngrok http 8000"
 
@@ -177,7 +178,8 @@ start_client() {
 start_agent() {
   step "call-agent worker ${DIM}(livekit)${OFF}"
   if running "$PAT_AGENT"; then ok "already running"; return 0; fi
-  ( cd "$ROOT/call-agent" && nohup .venv/bin/python worker.py dev \
+  ( cd "$ROOT/call-agent" && nohup bash -c \
+      'while true; do .venv/bin/python worker.py dev --no-reload; echo "voice agent stopped, starting it again"; sleep 3; done' \
       > "$LOGS/callagent.log" 2>&1 & )
   wait_for "registered with livekit" 45 \
     grep -q "registered worker" "$LOGS/callagent.log" \
