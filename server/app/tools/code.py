@@ -5,6 +5,7 @@ step lives in app.agent, not here.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 
 import structlog
@@ -105,6 +106,35 @@ def _graph_node_to_evidence(node: dict, score: float = 0.55) -> dict:
     snippet = f"module {path}" + (f" ({', '.join(snippet_bits)})" if snippet_bits else "")
     return make_evidence("code", path, snippet, score)
 
+# Searches running right now: (query, repo, workspace) -> (top_k, task).
+_running: dict[tuple, tuple[int, asyncio.Task]] = {}
+
+
+async def _retrieve_once(query: str, repo_id: str | None, workspace_id: str | None, top_k: int) -> list[dict]:
+    """_retrieve_ranked, but two identical searches at the same moment share one.
+
+    A "why" question runs search_code and explain_why together, and both search
+    for the same words. Doing it twice doubled the cost and, on Voyage's free
+    limit, got the second one refused, so explain_why never reached the commits.
+    """
+    key = (query, repo_id, workspace_id)
+    running = _running.get(key)
+    if running and running[0] >= top_k and running[1].get_loop() is asyncio.get_running_loop():
+        return (await asyncio.shield(running[1]))[:top_k]
+
+    task = asyncio.ensure_future(_retrieve_ranked(query, repo_id, workspace_id, top_k))
+    _running[key] = (top_k, task)
+
+    def finished(done: asyncio.Task) -> None:
+        if _running.get(key, (0, None))[1] is done:
+            del _running[key]
+        if not done.cancelled():
+            done.exception()  # read it, or asyncio warns when every caller has gone
+
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
 
 async def search_code(query: str, repo_id: str | None = None, workspace_id: str | None = None, top_k: int = 8) -> dict:
     # Cross-repo mode: no specific repo named, so search every repo in the
@@ -116,7 +146,7 @@ async def search_code(query: str, repo_id: str | None = None, workspace_id: str 
     if not repo_id and not workspace_id:
         return tool_error("search_code", "no repo_id or workspace_id given — nothing to search")
     try:
-        chunks = await _retrieve_ranked(query, repo_id, workspace_id, top_k)
+        chunks = await _retrieve_once(query, repo_id, workspace_id, top_k)
     except Exception as exc:  # noqa: BLE001 - surfaced as a typed tool error, not a 500
         log.error("tool.search_code_error", error=str(exc))
         return tool_error("search_code", f"search_code failed: {exc}")
