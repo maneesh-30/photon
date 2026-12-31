@@ -12,7 +12,6 @@ would be one LLM turn per sentence, most of them for "yeah", "right",
 """
 from __future__ import annotations
 
-import asyncio
 import re
 
 import structlog

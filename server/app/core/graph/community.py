@@ -49,7 +49,7 @@ def detect_communities(
     # Remap labels to consecutive integers
     unique = sorted(set(labels))
     remap = {old: new for new, old in enumerate(unique)}
-    labels = [remap[l] for l in labels]
+    labels = [remap[label] for label in labels]
 
     result = []
     for node, community in zip(nodes, labels):

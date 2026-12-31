@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict, deque
-from typing import Optional
 
 import google.generativeai as genai
 
@@ -219,7 +218,6 @@ Phases data:
 
     result: list[dict] = []
     for phase_idx, llm_phase in enumerate(llm_phases):
-        phase_nodes_raw = phases_raw[phase_idx] if phase_idx < len(phases_raw) else []
         enriched_files = []
         for f in llm_phase.get("files", []):
             orig = path_to_node.get(f["path"], {})

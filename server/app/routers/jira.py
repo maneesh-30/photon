@@ -8,8 +8,6 @@ this cannot see more of Jira than the person who connected it can.
 """
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Optional
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException

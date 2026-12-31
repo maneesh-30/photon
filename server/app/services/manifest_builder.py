@@ -1,6 +1,5 @@
 from __future__ import annotations
 from pathlib import Path
-from typing import Iterator
 import pathspec
 import structlog
 

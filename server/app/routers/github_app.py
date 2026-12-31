@@ -28,7 +28,7 @@ from app.config import get_settings
 from app.core.auth import get_current_user
 from app.core.workspace import get_current_workspace, require_role
 from app.database import get_session
-from app.models import Repo, RepoStatus, WorkspaceRole, GitHubInstallation, GitHubInstallationRead, Job, Repo, RepoSourceType, User, Workspace
+from app.models import Repo, RepoStatus, WorkspaceRole, GitHubInstallation, GitHubInstallationRead, Job, RepoSourceType, User, Workspace
 from app.services.github_app_auth import generate_app_jwt, get_installation_token_async
 from app.tasks.ingestion import run_ingestion
 

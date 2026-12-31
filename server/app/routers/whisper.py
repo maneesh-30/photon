@@ -31,7 +31,6 @@ from app.models import (
     WhisperLineCreate,
     WhisperMessage,
     WhisperMessageRead,
-    WhisperRole,
     WhisperSession,
     WhisperSessionRead,
     WhisperSource,

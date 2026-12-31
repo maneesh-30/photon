@@ -12,7 +12,7 @@ answer, not a missing one. Fewer, real tools produce better plans.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession

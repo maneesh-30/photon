@@ -54,10 +54,10 @@ def _find_block_end_python(lines: list[str], start: int) -> int:
     header = lines[start]
     base_indent = len(header) - len(header.lstrip())
     for i in range(start + 1, len(lines)):
-        l = lines[i]
-        if l.strip() == "":
+        line = lines[i]
+        if line.strip() == "":
             continue
-        indent = len(l) - len(l.lstrip())
+        indent = len(line) - len(line.lstrip())
         if indent <= base_indent:
             return i
     return len(lines)

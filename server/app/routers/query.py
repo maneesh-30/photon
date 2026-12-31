@@ -8,7 +8,7 @@ from typing import Optional
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.database import get_session
-from app.models import QueryRequest, QueryIntent, Repo
+from app.models import QueryRequest, Repo
 from app.core.query_engine.intent_classifier import classify_intent
 from app.core.query_engine.retrieval import hybrid_retrieve
 from app.core.query_engine.context_assembler import assemble_context

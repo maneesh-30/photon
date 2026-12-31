@@ -29,7 +29,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.workspace import require_role
 from app.database import get_session
 from app.mock import loader
-from app.models import Job, Repo, RepoRead, RepoSourceType, RepoStatus, Workspace, WorkspaceRole
+from app.models import Job, Repo, RepoSourceType, Workspace, WorkspaceRole
 from app.tasks.ingestion import run_ingestion
 
 log = structlog.get_logger()

@@ -12,7 +12,6 @@ import structlog
 
 from app.config import get_settings
 from app.core.embedding.embedder import vector_search
-from app.core.graph.builder import Neo4jClient
 from app.core.query_engine.retrieval import hybrid_retrieve
 from app.core.retrieval.rerank import rerank_chunks
 from app.models import QueryIntent
@@ -106,6 +105,7 @@ def _graph_node_to_evidence(node: dict, score: float = 0.55) -> dict:
     snippet = f"module {path}" + (f" ({', '.join(snippet_bits)})" if snippet_bits else "")
     return make_evidence("code", path, snippet, score)
 
+
 # Searches running right now: (query, repo, workspace) -> (top_k, task).
 _running: dict[tuple, tuple[int, asyncio.Task]] = {}
 
@@ -133,7 +133,6 @@ async def _retrieve_once(query: str, repo_id: str | None, workspace_id: str | No
 
     task.add_done_callback(finished)
     return await asyncio.shield(task)
-
 
 
 async def search_code(query: str, repo_id: str | None = None, workspace_id: str | None = None, top_k: int = 8) -> dict:

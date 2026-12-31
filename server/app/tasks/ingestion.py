@@ -8,7 +8,7 @@ from typing import Optional
 
 import structlog
 import redis
-from sqlmodel import create_engine, Session, select
+from sqlmodel import Session
 
 from app.tasks.celery_app import celery_app
 from app.config import get_settings
@@ -105,7 +105,6 @@ def run_ingestion(self, repo_id: str, job_id: str):
                 raise ValueError(f"Repo {repo_id} not found")
             repo_source = repo.source_type
             repo_url = repo.source_url
-            repo_name = repo.name
             existing_path = repo.local_path
             github_installation_id = repo.github_installation_id
             workspace_id = repo.workspace_id
@@ -447,13 +446,8 @@ def _resolve_import(import_str: str, current_file: str, language: str) -> Option
         # Relative imports: ./foo  ../bar/baz
         if path.startswith("."):
             # Resolve relative to current file's directory
-            from pathlib import Path
-            current_dir = Path(current_file).parent
-            
             # Resolve the relative path
             try:
-                resolved_path = (current_dir / path).resolve()
-                # Convert back to string and get relative to root
                 # Since current_file is already relative, we need to resolve relative to it
                 current_parts = current_file.replace("\\", "/").split("/")
                 # Remove the filename, keep directory

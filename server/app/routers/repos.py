@@ -3,13 +3,12 @@ import os
 import zipfile
 import io
 import asyncio
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import SQLModel, select
 
 from app.database import get_session
-from app.models import WorkspaceRole, Repo, RepoCreate, RepoRead, RepoStatus, RepoSourceType, Job, User, Workspace
+from app.models import WorkspaceRole, Repo, RepoCreate, RepoRead, RepoSourceType, Job, User, Workspace
 from app.config import get_settings
 from app.tasks.ingestion import run_ingestion
 from app.core.auth import get_current_user

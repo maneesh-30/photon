@@ -59,7 +59,7 @@ async def check_conflict(claim: str, repo_id: str | None = None) -> dict:
         log.error("tool.check_conflict_llm_error", error=str(exc))
         return tool_error("check_conflict", f"LLM judge call failed: {exc}")
 
-    lines = [l.strip() for l in raw.splitlines() if l.strip()] if raw else []
+    lines = [line.strip() for line in raw.splitlines() if line.strip()] if raw else []
     verdict = lines[0].lower() if lines else "insufficient"
     if verdict not in ("agrees", "conflicts", "insufficient"):
         verdict = "insufficient"

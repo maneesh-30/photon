@@ -1,6 +1,5 @@
 from __future__ import annotations
 from typing import Optional
-from collections import deque
 import structlog
 
 from neo4j import AsyncGraphDatabase, AsyncDriver
