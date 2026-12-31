@@ -15,6 +15,7 @@ from app.tasks.ingestion import run_ingestion
 from app.core.auth import get_current_user
 from app.core.workspace import get_current_workspace, require_role
 from app.services.estimate import estimate as compute_estimate, files_from_size_kb
+from app.services.repo_cleanup import purge_repo_index
 
 router = APIRouter()
 settings = get_settings()
@@ -185,5 +186,7 @@ async def delete_repo(
         raise HTTPException(status_code=404, detail="Repo not found")
     if not _may_access(repo, current_user, workspace):
         raise HTTPException(status_code=404, detail="Repo not found")
+    # Index first, row second — see purge_repo_index.
+    await purge_repo_index(repo.id)
     await session.delete(repo)
     await session.commit()

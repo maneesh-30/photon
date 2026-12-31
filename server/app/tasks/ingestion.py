@@ -56,6 +56,25 @@ def _update_repo(session: Session, repo_id: str, **kwargs):
         session.commit()
 
 
+def _purge_if_deleted(engine, repo_id: str) -> None:
+    """Clean up after a repo that was deleted while it was being ingested.
+
+    The delete route purges what exists at that moment, but this worker keeps
+    writing chunks and graph nodes afterwards, which would bring the deleted
+    repo's code back into search. Logged rather than raised so it can't mask
+    the ingest's own error.
+    """
+    try:
+        with Session(engine) as s:
+            if s.get(Repo, repo_id) is not None:
+                return
+        from app.services.repo_cleanup import purge_repo_index
+
+        asyncio.run(purge_repo_index(repo_id))
+    except Exception as exc:
+        log.error("ingestion.purge_failed", repo_id=repo_id, error=str(exc))
+
+
 @celery_app.task(bind=True, name="app.tasks.ingestion.run_ingestion", max_retries=2)
 def run_ingestion(self, repo_id: str, job_id: str):
     """
@@ -362,6 +381,9 @@ def run_ingestion(self, repo_id: str, job_id: str):
             )
         _publish(r, repo_id, job_id, "failed", 0, str(exc))
         raise
+
+    finally:
+        _purge_if_deleted(engine, repo_id)
 
 
 def _resolve_import(import_str: str, current_file: str, language: str) -> Optional[str]:

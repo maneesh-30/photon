@@ -160,10 +160,11 @@ record, and the ticket layer.
 
 ## Known defects (from the `server/app/core/` review)
 
-- [ ] **Deleting a repo leaves its chunks searchable.** `delete_repo`
-      (`routers/repos.py:188`) removes only the Postgres row;
-      `delete_repo_chunks` (`embedder.py:144`) is never called. Workspace-wide
-      `search_code` keeps citing deleted repos. Neo4j nodes leak too.
+- [x] ~~**Deleting a repo leaves its chunks searchable.**~~ Fixed — both delete
+      routes (`repos.py`, `mock.py`) now call `purge_repo_index()`, which clears
+      Qdrant and Neo4j before the Postgres row goes. Ingestion does the same on
+      exit if its repo was deleted mid-run. Not covered: chunks orphaned by
+      deletes made before this fix, and the clone under `REPOS_STORAGE_PATH`.
 - [ ] **Real relevance score is discarded.** `embedder.py:127` keeps only
       `hit.payload`; `tools/code.py:21` fakes a score from rank order. No
       threshold is possible, so a code question never comes back empty.

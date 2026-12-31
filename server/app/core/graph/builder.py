@@ -186,6 +186,19 @@ class Neo4jClient:
                 target_id=target_id,
             )
 
+    async def delete_repo_graph(self, repo_id: str) -> None:
+        """Remove a repo's Module nodes, the Symbols they define, and all edges."""
+        async with self._driver.session() as s:
+            result = await s.run(
+                """
+                MATCH (m:Module {repo_id: $repo_id})
+                OPTIONAL MATCH (m)-[:DEFINES]->(sym:Symbol)
+                DETACH DELETE sym, m
+                """,
+                repo_id=repo_id,
+            )
+            await result.consume()
+
     async def get_repo_graph(self, repo_id: str, depth: int = 2) -> dict:
         """Return all Module nodes and IMPORTS edges for a repo."""
         async with self._driver.session() as s:

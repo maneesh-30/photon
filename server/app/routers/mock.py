@@ -154,6 +154,9 @@ async def disable_mock(
         )
         repo = result.scalars().first()
         if repo:
+            from app.services.repo_cleanup import purge_repo_index
+
+            await purge_repo_index(repo.id)
             await session.delete(repo)
             await session.commit()
         log.info("mock.disabled", provider="github", workspace_id=workspace.id)
