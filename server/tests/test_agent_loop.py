@@ -25,7 +25,7 @@ def test_agent_package_has_zero_transport_imports():
     assert py_files, "expected app/agent/*.py to exist"
 
     for path in py_files:
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]

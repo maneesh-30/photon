@@ -1,13 +1,12 @@
 [build-system]
 requires = ["setuptools>=68"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
-name = "yasml-backend"
+name = "photon-backend"
 version = "0.1.0"
-description = "YASML Codebase Intelligence API"
+description = "Photon API"
 requires-python = ">=3.12"
-readme = "README.md"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -17,8 +16,13 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 target-version = "py312"
+# Sample repo that Photon indexes. Answers cite its line numbers, so leave it alone.
+extend-exclude = ["app/seed/data"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"evals/*" = ["E402"]  # they put server/ on the path before importing the app

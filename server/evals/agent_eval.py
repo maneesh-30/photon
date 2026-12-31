@@ -20,7 +20,12 @@ Scored per case:
   cites   — is every [ev_xxx] marker in the answer a real id from this
             turn's evidence? (a fabricated locator is a build-breaking bug)
 """
-import asyncio, os, re, statistics, sys, time
+import asyncio
+import os
+import re
+import statistics
+import sys
+import time
 # Run from anywhere: this file lives in server/evals/.
 _SERVER = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _SERVER)
@@ -141,7 +146,8 @@ async def main():
     for case in cases:
         for i in range(trials):
             r = await run_case(case)
-            rows.append((case["id"], r)); times.append(r["ms"])
+            rows.append((case["id"], r))
+            times.append(r["ms"])
             flags = "".join([" T" if not r["tools_ok"] else "  ", " C" if not r["content_ok"] else "  ",
                              " A" if not r["abstain_ok"] else "  ", " X" if not r["cites_ok"] else "  "])
             print(f"{case['id']:14s} #{i+1} {r['ms']:5d}ms [{flags}] {r['conf']:6s} "

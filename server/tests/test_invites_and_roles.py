@@ -57,7 +57,7 @@ def team():
 
 
 def test_invite_approval_and_roles(team):
-    ws, owner, member, outsider = team["workspace"], team["owner"], team["member"], team["outsider"]
+    owner, member, outsider = team["owner"], team["member"], team["outsider"]
     with httpx.Client(**team["client_kwargs"]) as c:
         # ── an owner mints a code; a non-member cannot ──────────────────
         code = c.post("/api/workspaces/invite", headers=owner["scoped"]).json()["code"]

@@ -196,7 +196,7 @@ def test_a_client_question_reaches_the_thread_and_a_colleague_line_does_not(clie
 
     # The transcript still recorded all of it.
     lines = client.get(f"/api/whisper/sessions/{session_id}/lines", headers=a).json()
-    assert [l["text"] for l in lines] == ["let me check that for you", "yeah"]
+    assert [line["text"] for line in lines] == ["let me check that for you", "yeah"]
 
     # Threads persist after the call ends — that is the point of a thread.
     client.post(f"/api/whisper/sessions/{session_id}/end", headers=a).raise_for_status()
