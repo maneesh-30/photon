@@ -84,12 +84,12 @@ async def assemble_context(
             "### Answer"
         )
     else:
-        # No chunks retrieved — answer from general knowledge but be honest
+        # No chunks retrieved — say so. Photon never answers without evidence.
         prompt = (
             "You are an expert software engineer helping a developer understand a codebase.\n"
             "No specific code snippets were retrieved for this question. "
-            "Answer as helpfully as you can based on the question alone, "
-            "and note if you would need to see specific files to give a more precise answer.\n\n"
+            "Do not answer from general knowledge and do not guess. Say plainly that nothing "
+            "in this codebase matched, and suggest how to rephrase the question.\n\n"
             f"### Question\n{question}\n\n"
             "### Answer"
         )
