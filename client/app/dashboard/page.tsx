@@ -6,6 +6,7 @@ import Toggle from "../_ui/Toggle";
 import { useRouter, useSearchParams } from "next/navigation";
 import AuthGuard from "../AuthGuard";
 import ConnectGithubDialog from "./ConnectGithubDialog";
+import RecentCalls from "./RecentCalls";
 import SourcesGrid from "./SourcesGrid";
 import ConnectSourceModal from "./ConnectSourceModal";
 import WorkspaceMembersDialog from "./WorkspaceMembersDialog";
@@ -760,6 +761,8 @@ function Dashboard() {
             </ul>
           )}
         </section>
+
+        {current && <RecentCalls key={current} />}
 
         {ready.length > 0 && (
           <section className="mt-20 flex flex-wrap items-center justify-between gap-6 border-t pt-10" style={{ borderColor: "var(--l-rule)" }}>
