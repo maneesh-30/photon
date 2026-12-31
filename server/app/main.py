@@ -87,17 +87,17 @@ async def redis_listener():
 async def lifespan(app: FastAPI):
     await create_db_and_tables()
     task = asyncio.create_task(redis_listener())
-    log.info("YASML API started")
+    log.info("Photon API started")
     yield
     task.cancel()
-    log.info("YASML API stopped")
+    log.info("Photon API stopped")
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
 
 app = FastAPI(
-    title="YASML — Codebase Intelligence API",
-    description="Ingest, graph, and query any codebase with natural language.",
+    title="Photon API",
+    description="An AI engineer that joins calls and answers from your code, docs and tickets.",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -113,9 +113,9 @@ app.add_middleware(
 )
 
 # ─── Routers ──────────────────────────────────────────────────────────────────
+
 # Only members of a repo's workspace may reach anything that belongs to it.
 repo_members = [Depends(require_repo_access)]
-
 
 app.include_router(repos.router,        prefix="/api/repos",       tags=["repos"])
 app.include_router(jobs.router,         prefix="/api/jobs",        tags=["jobs"], dependencies=repo_members)

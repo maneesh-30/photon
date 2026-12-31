@@ -1,4 +1,4 @@
-"""Code tools — thin JSON wrappers around YASML's existing retrieval
+"""Code tools — thin JSON wrappers around the existing retrieval
 internals (app.core.embedding.embedder, app.core.graph.builder,
 app.core.query_engine.*). No prose leaves this layer; the LLM composition
 step lives in app.agent, not here.
