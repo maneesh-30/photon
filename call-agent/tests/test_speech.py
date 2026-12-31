@@ -1,4 +1,5 @@
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
@@ -31,7 +32,6 @@ def test_markers_are_stripped_for_speech(raw, expected):
 
 
 def test_no_marker_syntax_survives():
-    import re
     out = for_speech("A [ev_1a2b] B [ev_3c4d, ev_5e6f] C [ev_beef01]")
     assert "ev_" not in out and "[" not in out and "]" not in out
 

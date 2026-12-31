@@ -1,5 +1,7 @@
 """Screen-frame buffering rules — a stale frame must never be sent."""
-import sys, os, time
+import sys
+import os
+import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import asyncio

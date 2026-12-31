@@ -2,7 +2,8 @@
 adapter — no LiveKit, no Sarvam key. Covers what the voice stack CANNOT
 test on its own: that the caller's language is detected, carried to the
 brain-api, used for the greeting, and handed to the adapter for TTS."""
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import asyncio

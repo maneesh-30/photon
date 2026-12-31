@@ -4,7 +4,8 @@ docstring). Poke still exists, but only for what it ALSO does: re-linking
 which participant AgentSession listens to (adapters/livekit_adapter.py's
 set_participant, exercised there, not here) and attaching a display name
 for transcript lines, which IS orchestrator state and is tested below."""
-import sys, os
+import sys
+import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import asyncio
