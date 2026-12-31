@@ -67,7 +67,7 @@ export default function WorkspaceMembersDialog({
   };
 
   useEffect(() => {
-    refresh();
+    queueMicrotask(refresh);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

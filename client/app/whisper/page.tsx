@@ -107,11 +107,6 @@ function WhisperPage() {
     }
   }, []);
 
-  useEffect(() => {
-    void refreshSessions();
-  }, [refreshSessions]);
-
-
   const open = useCallback(async (s: WhisperSession) => {
     setActive(s);
     setError(null);
@@ -123,17 +118,16 @@ function WhisperPage() {
 
   // ?session=<id> — how the call page's "whisper" button lands you straight
   // in the right thread rather than on a list you then have to read.
-  const opened = useRef(false);
   useEffect(() => {
-    if (opened.current || !sessions.length) return;
-    const wanted = new URLSearchParams(window.location.search).get("session");
-    if (!wanted) return;
-    const found = sessions.find((s) => s.id === wanted);
-    if (found) {
-      opened.current = true;
-      void open(found);
-    }
-  }, [sessions, open]);
+    listWhisperSessions()
+      .then((list) => {
+        setSessions(list);
+        const wanted = new URLSearchParams(window.location.search).get("session");
+        const found = list.find((s) => s.id === wanted);
+        return found && open(found);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, [open]);
 
   // Poll while a session is open. Suggestions arrive because the CLIENT
   // spoke, not because this tab did anything, so there is nothing to react

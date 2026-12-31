@@ -1,8 +1,10 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { getToken } from "@/lib/api";
+
+const neverChanges = () => () => {};
 
 /** Client-side route guard.
  *
@@ -14,13 +16,13 @@ import { getToken } from "@/lib/api";
  */
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const [ready, setReady] = useState(false);
+  // The server has no localStorage, so it always renders the blank screen.
+  const signedIn = useSyncExternalStore(neverChanges, () => Boolean(getToken()), () => false);
 
   useEffect(() => {
     if (!getToken()) router.replace("/login");
-    else setReady(true);
-  }, [router]);
+  }, [router, signedIn]);
 
-  if (!ready) return <div className="min-h-screen bg-neutral-950" />;
+  if (!signedIn) return <div className="min-h-screen bg-neutral-950" />;
   return <>{children}</>;
 }

@@ -2,12 +2,9 @@
 
 import { useEffect, useState } from "react";
 import {
-  GITHUB_STATE_LABEL,
   disableMock,
   enableMock,
-  getGithubStatus,
   getMockStatus,
-  type GithubStatus,
   type MockProvider,
 } from "@/lib/api";
 import { INTEGRATIONS, SCOPE_LABEL, type Integration } from "@/lib/integrations";
@@ -46,14 +43,6 @@ export default function SourcesGrid({
    * same as adding a repo — false disables the "try with mock data" links. */
   canUseMock?: boolean;
 }) {
-  // GitHub's label comes from the shared status rather than a local count,
-  // so the card, the dialog and the call setup screen all say the same
-  // thing about whether it is connected.
-  const [github, setGithub] = useState<GithubStatus | null>(null);
-  useEffect(() => {
-    getGithubStatus().then(setGithub).catch(() => setGithub(null));
-  }, [githubConnected]);
-
   // Which providers already have fictional [MOCK] data for this workspace
   // (server/app/routers/mock.py) — a workspace's own testing aid, never a
   // real connection, so it's tracked and shown separately from `connected`.
@@ -62,7 +51,6 @@ export default function SourcesGrid({
   const refreshMock = () => getMockStatus().then(setMock).catch(() => {});
   useEffect(() => {
     refreshMock();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [githubConnected]);
 
   const tryMock = async (key: MockProvider) => {

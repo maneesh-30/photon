@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   disableMock,
   enableMock,
@@ -40,15 +40,14 @@ export default function CallSetup({
   const [showMore, setShowMore] = useState(false);
   const [mockBusy, setMockBusy] = useState<string | null>(null);
 
-  const loadOptions = useCallback(async (firstLoad: boolean) => {
-    const o = await getCallOptions();
-    setOptions(o);
-    if (firstLoad) setSources(o.default_enabled);
-  }, []);
-
   useEffect(() => {
-    loadOptions(true).catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [loadOptions]);
+    getCallOptions()
+      .then((o) => {
+        setOptions(o);
+        setSources(o.default_enabled);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, []);
 
   const tryMock = async (key: MockProvider) => {
     setMockBusy(key);
@@ -74,7 +73,7 @@ export default function CallSetup({
     try {
       await disableMock(key);
       setSources((prev) => prev.filter((k) => k !== key));
-      await loadOptions(false);
+      setOptions(await getCallOptions());
     } finally {
       setMockBusy(null);
     }

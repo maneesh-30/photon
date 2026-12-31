@@ -329,11 +329,6 @@ export default function CallPage() {
     connect();
   }, [autoJoin, meetingCode, connect]);
 
-  const openTab = useCallback((tab: Tab) => {
-    setLastTab(tab);
-    setPanel((prev) => (prev === tab ? null : tab));
-  }, []);
-
   const [whisperBusy, setWhisperBusy] = useState(false);
 
   /** Bind a whisper session to THIS meeting, so every transcript line the
@@ -374,8 +369,11 @@ export default function CallPage() {
             // Carry the meeting code through the detour so the user comes
             // back to THIS call rather than starting a fresh one.
             const back = meetingCode ? `/call?code=${meetingCode}` : "/call";
-            window.location.href =
-              `/dashboard?connect=${connectPrompt}&return=${encodeURIComponent(back)}`;
+            // A full page load on purpose: it hangs up the call cleanly.
+            // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+            window.location.assign(
+              `/dashboard?connect=${connectPrompt}&return=${encodeURIComponent(back)}`,
+            );
           }}
           onLater={() => setConnectPrompt(null)}
         />

@@ -314,7 +314,6 @@ function Dashboard() {
   };
 
   const ready = repos.filter((r) => isReady(r.status));
-  const indexing = repos.filter((r) => isActive(r.status));
   const workspace = workspaces.find((w) => w.id === current);
   // Mirrors the server's own gates (require_role(OWNER) on connecting a
   // source, require_role(MEMBER) on repo add/delete) so a viewer sees a
