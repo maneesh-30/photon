@@ -114,6 +114,8 @@ the log records some as low as 20.
   and [`test_signed_out_access.py`](server/tests/test_signed_out_access.py) try to
   break this over real HTTP.
 - Guests wait outside a call until a member lets them in, checked on the server.
+- Only the voice worker can write a call's transcript. It proves itself with a key that
+  fits one call, so knowing the call's code is not enough.
 - Connector credentials are encrypted, and are never sent back by the API.
 - Production refuses to start without a real `SECRET_KEY`.
 
@@ -184,7 +186,7 @@ You need free keys from [LiveKit](https://livekit.io), [Deepgram](https://deepgr
 | `BACKUP_LLM_API_KEY` | Optional. A second provider (Groq by default), used only when OpenRouter refuses |
 | `GITHUB_TOKEN` | Fallback token for public-repo cloning |
 | `GITHUB_APP_ID` / `GITHUB_APP_SLUG` / `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` / `GITHUB_APP_PRIVATE_KEY` | GitHub App (sign-in + private-org repo access) — bootstrap via `/dev/github-app/new` (dev-only route) |
-| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | LiveKit Cloud project |
+| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | LiveKit Cloud project. The secret must match `call-agent/.env`: it also proves requests come from the voice worker |
 | `DEEPGRAM_API_KEY`, `SARVAM_API_KEY` | Voice stack credentials (used by `call-agent/`, not the server itself) |
 | `REPOS_STORAGE_PATH` | Local clone storage — set this; the default gets wiped on reboot |
 
@@ -255,8 +257,6 @@ scripts/       Start and stop everything with one command
 - Whisper works on Photon's own calls and on pasted text. Joining Google Meet, Zoom
   or Teams needs an account with a meeting-bot provider.
 - Customer accounts and logs are sample data; no CRM is connected yet.
-- The voice worker is trusted by the call's code alone, so anyone holding a code can add
-  lines to that call's transcript. It needs its own key before public use.
 - `find_usages` and `trace_symbol` work from imports and search, not a full call graph.
 
 ## More
