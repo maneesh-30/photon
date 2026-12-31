@@ -72,7 +72,8 @@ def build_manifest(repo_path: str) -> list[dict]:
         if not abs_path.is_file():
             continue
 
-        rel = str(abs_path.relative_to(root))
+        # Forward slashes on Windows too: imports are matched against these paths.
+        rel = abs_path.relative_to(root).as_posix()
 
         # Apply exclusion rules
         if ALWAYS_EXCLUDE.match_file(rel):
