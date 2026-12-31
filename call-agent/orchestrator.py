@@ -36,6 +36,7 @@ from language import (
 )
 from small_talk import Turn, classify
 from speech import for_speech, with_thinking_sound
+from worker_key import worker_headers
 
 log = structlog.get_logger()
 
@@ -246,8 +247,9 @@ class Orchestrator:
             return
         try:
             async with self._transcript_lock:
-                await self._http.post(
+                saved = await self._http.post(
                     f"{self.brain_api_url}/api/meetings/{self.meeting_slug}/transcript",
+                    headers=worker_headers(self.meeting_slug),
                     json={
                         "role": role,
                         "speaker_name": speaker_name,
@@ -257,6 +259,7 @@ class Orchestrator:
                     },
                     timeout=10.0,
                 )
+                saved.raise_for_status()
         except Exception as exc:  # noqa: BLE001
             log.warning("orchestrator.transcript_write_failed", error=str(exc))
 

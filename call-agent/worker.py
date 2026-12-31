@@ -18,6 +18,7 @@ from livekit import agents, rtc
 
 from adapters.livekit_adapter import LiveKitAdapter
 from language import greeting_for, lookup_filler_for
+from worker_key import worker_headers
 from orchestrator import Orchestrator
 
 load_dotenv()
@@ -37,10 +38,13 @@ async def _call_config(room_name: str) -> dict:
     """
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(f"{BRAIN_API_URL}/api/meetings/{room_name}/call-config")
+            resp = await client.get(
+                f"{BRAIN_API_URL}/api/meetings/{room_name}/call-config", headers=worker_headers(room_name)
+            )
             if resp.status_code == 200:
                 return resp.json()
-            log.info("worker.call_config_unavailable", status=resp.status_code, room=room_name)
+            # 401 means LIVEKIT_API_SECRET differs between server/.env and call-agent/.env.
+            log.warning("worker.call_config_unavailable", status=resp.status_code, room=room_name)
     except Exception as exc:  # noqa: BLE001
         log.warning("worker.call_config_failed", error=str(exc), room=room_name)
     return {}

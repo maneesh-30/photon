@@ -222,6 +222,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 10080  # 7 days
 
+    # Also proves that a request comes from our voice worker (core/worker_key.py).
+    livekit_api_secret: str = ""
+
     @model_validator(mode="after")
     def _secrets_are_real(self) -> "Settings":
         """Never sign logins with a key that anyone can read in this file."""

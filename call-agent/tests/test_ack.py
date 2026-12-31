@@ -105,6 +105,8 @@ def test_no_acknowledgement_without_a_live_share():
 import orchestrator as orch_mod  # noqa: E402
 from language import LOOKUP_FILLERS  # noqa: E402
 from speech import THINKING_SOUNDS  # noqa: E402
+import httpx  # noqa: E402
+from worker_key import worker_headers  # noqa: E402
 
 
 def _is_answer(spoken: str) -> bool:
@@ -265,9 +267,11 @@ def test_a_late_answer_is_not_held_any_further():
 def test_a_slow_transcript_save_delays_nothing_and_keeps_its_order():
     class SlowSaves:
         def __init__(self): self.saved = []
-        async def post(self, url, json, timeout):
+        async def post(self, url, json, headers, timeout):
+            assert headers == worker_headers("call")  # or the server refuses the line
             await asyncio.sleep(0.3 if json["role"] == "human" else 0)
             self.saved.append(json["role"])
+            return httpx.Response(201, request=httpx.Request("POST", url))
 
     async def go():
         spoken_at = []

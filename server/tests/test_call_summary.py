@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.config import get_settings
+from app.core.worker_key import worker_key
 from app.services.call_summary import build_summary
 
 API = "http://localhost:8000"
@@ -96,13 +98,20 @@ def test_only_members_can_read_it():
         assert call.status_code == 201, call.text
         slug = call.json()["slug"]
 
+        secret = get_settings().livekit_api_secret
+        worker = {"X-Worker-Key": worker_key(secret, slug)}
+
         assert http.get("/api/meetings?spoken=true", headers=member).json() == []
         for line in (
             {"role": "human", "speaker_name": "Maya", "text": "how many retries?"},
             {"role": "agent", "speaker_name": "Photon", "text": "Three.",
              "details": _details("how many retries?")},
         ):
-            assert http.post(f"/api/meetings/{slug}/transcript", json=line).status_code == 201
+            sent = http.post(f"/api/meetings/{slug}/transcript", json=line, headers=worker)
+            assert sent.status_code == 201
+        if secret:  # the code alone is not enough
+            assert http.post(f"/api/meetings/{slug}/transcript", json=line).status_code == 401
+            assert http.get(f"/api/meetings/{slug}/call-config").status_code == 401
 
         summary = http.get(f"/api/meetings/{slug}/summary", headers=member).json()
         assert summary["title"] == "Summary test"

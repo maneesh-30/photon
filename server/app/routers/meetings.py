@@ -18,6 +18,7 @@ from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.auth import get_current_user
+from app.core.worker_key import require_worker
 from app.core.workspace import get_current_workspace, membership_for, require_role
 from app.database import get_session
 from app.models import (
@@ -171,7 +172,7 @@ async def get_meeting(
     return await _meeting_by_slug(session, slug)
 
 
-@router.post("/{slug}/transcript", status_code=201)
+@router.post("/{slug}/transcript", status_code=201, dependencies=[Depends(require_worker)])
 async def append_transcript(
     slug: str,
     payload: TranscriptEntryCreate,
@@ -179,10 +180,8 @@ async def append_transcript(
 ):
     """Append one line. Called by the call-agent worker as turns finalize.
 
-    Unauthenticated for the same reason /api/agent/ask is (demo scope, see
-    CLAUDE.md): the worker is a server-side component with no user session.
-    Before this is exposed beyond localhost it needs a shared secret — noted
-    rather than pretended away.
+    The worker has no user session, so it proves itself with a key instead
+    (core/worker_key.py). People on the call cannot write here.
     """
     meeting = await _meeting_by_slug(session, slug)
 
@@ -394,16 +393,12 @@ async def update_config(
     return meeting
 
 
-@router.get("/{slug}/call-config")
+@router.get("/{slug}/call-config", dependencies=[Depends(require_worker)])
 async def call_config(slug: str, session: AsyncSession = Depends(get_session)):
     """Configuration the call-agent worker needs at job start.
 
-    Unauthenticated, like /api/agent/ask, for the same reason: the worker is
-    a server-side component with no user session (see CLAUDE.md). It returns
-    no secrets and no content — only which voice stack and persona this room
-    was configured with — but it does confirm a room exists, so it needs the
-    same shared secret as the transcript endpoint before this is exposed
-    beyond localhost.
+    For the worker only, like the transcript route. It returns no secrets and
+    no content, only how this call was set up.
     """
     meeting = await _meeting_by_slug(session, slug)
     workspace = await session.get(Workspace, meeting.workspace_id)
