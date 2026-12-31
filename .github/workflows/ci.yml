@@ -11,6 +11,8 @@ jobs:
   server:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      LIVEKIT_API_SECRET: any-text-so-the-worker-check-is-tested
     defaults:
       run:
         working-directory: server
