@@ -10,6 +10,7 @@ import voyageai
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     Distance,
     VectorParams,
@@ -68,13 +69,23 @@ def get_voyage() -> voyageai.Client:
     return _voyage
 
 
-def _ensure_collection(client: QdrantClient) -> None:
-    existing = {c.name for c in client.get_collections().collections}
-    if COLLECTION not in existing:
+def create_if_missing(client: QdrantClient, name: str) -> None:
+    """On a new install two requests can both find it missing, and Qdrant refuses
+    the second one. That one has what it wanted, so it carries on."""
+    if client.collection_exists(name):
+        return
+    try:
         client.create_collection(
-            collection_name=COLLECTION,
+            collection_name=name,
             vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
         )
+    except UnexpectedResponse:
+        if not client.collection_exists(name):
+            raise
+
+
+def _ensure_collection(client: QdrantClient) -> None:
+    create_if_missing(client, COLLECTION)
     # Every search filters on one of these. Asking again for an index that
     # exists does nothing.
     for field, kind in (("repo_id", "keyword"), ("workspace_id", "keyword"), (_KEYWORD_ONLY, "bool")):

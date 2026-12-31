@@ -23,11 +23,11 @@ from functools import lru_cache
 from pathlib import Path
 
 import structlog
-from qdrant_client.models import Distance, Filter, PointStruct, VectorParams
+from qdrant_client.models import Filter, PointStruct
 from sqlmodel import Session, create_engine, select
 
 from app.config import get_settings
-from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant, search_points
+from app.core.embedding.embedder import create_if_missing, embed_texts, get_qdrant, search_points
 from app.models import Job, Repo, RepoSourceType, RepoStatus
 from app.tasks.ingestion import run_ingestion
 
@@ -165,13 +165,7 @@ def get_seed_repo_id() -> str | None:
 # ─── knowledge-base embedding (docs / tickets / slack) ──────────────────────
 
 def _ensure_kb_collection(name: str) -> None:
-    client = get_qdrant()
-    existing = {c.name for c in client.get_collections().collections}
-    if name not in existing:
-        client.create_collection(
-            collection_name=name,
-            vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
-        )
+    create_if_missing(get_qdrant(), name)
 
 
 def _collection_populated(name: str) -> bool:

@@ -12,9 +12,9 @@ import uuid
 from typing import Protocol
 
 import structlog
-from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
+from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
-from app.core.embedding.embedder import VECTOR_SIZE, embed_for_index, get_qdrant, search_points
+from app.core.embedding.embedder import create_if_missing, embed_for_index, get_qdrant, search_points
 
 log = structlog.get_logger()
 
@@ -45,12 +45,7 @@ class Connector(Protocol):
 
 
 def ensure_collection() -> None:
-    client = get_qdrant()
-    if COLLECTION not in {c.name for c in client.get_collections().collections}:
-        client.create_collection(
-            collection_name=COLLECTION,
-            vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
-        )
+    create_if_missing(get_qdrant(), COLLECTION)
 
 
 def index_items(workspace_id: str, provider: str, resource_id: str, items: list[Item]) -> int:
