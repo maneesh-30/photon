@@ -114,10 +114,16 @@ async def create_db_and_tables() -> None:
         # exist. That reasoning does NOT generalise to an opt-in source, and
         # a stored list still cannot distinguish "turned off" from "did not
         # exist yet" — see TODOS.md's known defects for the general case.
+        #
+        # Cast on every use: this column is JSONB where the ALTER above added
+        # it, but plain JSON on a new database, where create_all() builds it
+        # from the model. JSON has no || or @>, so without the casts a fresh
+        # install crashes here. The typeof check skips a JSON null ("use the
+        # defaults"), which || would otherwise turn into [null, "past_calls"].
         await conn.execute(text(
-            "UPDATE meetings SET enabled_sources = enabled_sources || '[\"past_calls\"]'::jsonb "
-            "WHERE enabled_sources IS NOT NULL "
-            "AND NOT (enabled_sources @> '[\"past_calls\"]'::jsonb)"
+            "UPDATE meetings SET enabled_sources = enabled_sources::jsonb || '[\"past_calls\"]'::jsonb "
+            "WHERE jsonb_typeof(enabled_sources::jsonb) = 'array' "
+            "AND NOT (enabled_sources::jsonb @> '[\"past_calls\"]'::jsonb)"
         ))
         # Existing workspaces predate the distinction. Backfilled as
         # individual rather than team: a workspace nobody was ever invited
