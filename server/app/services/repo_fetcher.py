@@ -11,6 +11,8 @@ from app.config import get_settings
 log = structlog.get_logger()
 settings = get_settings()
 
+HISTORY_DEPTH = 1000
+
 _CREDENTIAL_IN_URL_RE = re.compile(r"https://[^@/]+@")
 
 
@@ -37,7 +39,10 @@ def clone_github_repo(url: str, repo_id: str, token: Optional[str] = None) -> st
             url = url.replace("https://", f"https://{token}@")
 
     log.info("cloning_repo", url=_redact(url), dest=str(dest))
-    git.Repo.clone_from(url, str(dest), depth=1)
+    # Commit history, not just the latest snapshot: explain_why reads it. The
+    # blob filter skips the contents of OLD file versions, which nothing needs
+    # and which are most of a full clone's size.
+    git.Repo.clone_from(url, str(dest), depth=HISTORY_DEPTH, filter="blob:none")
     log.info("clone_complete", dest=str(dest))
     return str(dest)
 
