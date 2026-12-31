@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from livekit import agents, rtc
 
 from adapters.livekit_adapter import LiveKitAdapter
+from language import greeting_for, lookup_filler_for
 from orchestrator import Orchestrator
 
 load_dotenv()
@@ -54,6 +55,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     orchestrator: Orchestrator | None = None
     adapter: LiveKitAdapter | None = None
+    preparing: asyncio.Task | None = None
     try:
         # Orchestrator needs a TransportAdapter reference before it exists,
         # and the adapter needs an object implementing SessionCallbacks
@@ -83,6 +85,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
         await adapter.start()
         log.info("worker.session_started", room=ctx.room.name)
+        try:
+            # Otherwise its tile shows LiveKit's own id, "agent-AJ_B97x...".
+            await ctx.room.local_participant.set_name(orchestrator.agent_name)
+        except Exception as exc:  # noqa: BLE001 - only a label, never worth losing the call
+            log.warning("worker.name_not_set", error=str(exc))
+        # Fetched while people are still saying hello, so these play instantly.
+        preparing = asyncio.create_task(adapter.prepare_phrases(
+            [greeting_for("en-IN"), *(lookup_filler_for("en-IN", i) for i in range(4))]
+        ))
 
         # BUG (caught live, not in review): adapter.start() returns as soon
         # as the AgentSession is up and the announcement has played — it
@@ -104,6 +115,10 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         log.exception("worker.job_failed", room=ctx.room.name)
         raise
     finally:
+        if preparing:
+            preparing.cancel()
+        if adapter:
+            await adapter.aclose()
         if orchestrator:
             await orchestrator.close()
 

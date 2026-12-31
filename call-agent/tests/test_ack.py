@@ -4,7 +4,9 @@ Guards the three things that make it useful rather than annoying: it fires
 only when a frame is actually attached, it comes out in the caller's
 language, and it rotates instead of repeating one line forever.
 """
-import sys, os, time
+import sys
+import os
+import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import asyncio
@@ -99,7 +101,6 @@ def test_no_acknowledgement_without_a_live_share():
 # A turn is ~2.1-2.9s of silence. On a call that reads as the agent having
 # missed the question, so people repeat themselves and talk over the answer.
 
-import asyncio  # noqa: E402
 
 import orchestrator as orch_mod  # noqa: E402
 from language import LOOKUP_FILLERS  # noqa: E402
@@ -201,7 +202,6 @@ def test_the_answer_waits_after_a_filler_was_spoken():
     o = _orch_with(answer_delay=0.05)
     orch_mod.ACK_AFTER_SECONDS = 0.02
     orch_mod.POST_FILLER_PAUSE_SECONDS = 0.3
-    start = asyncio.get_event_loop_policy().new_event_loop().time
     import time as _t
     t0 = _t.monotonic()
     asyncio.run(o._handle_turn("what database does it use?"))
@@ -260,3 +260,27 @@ def test_a_late_answer_is_not_held_any_further():
     # filler at 0.05s + 0.2s gap = 0.25s, but the answer only lands at 0.6s,
     # so the total must stay at the answer's own latency, not 0.8s.
     assert _t.monotonic() - t0 < 0.75
+
+
+def test_a_slow_transcript_save_delays_nothing_and_keeps_its_order():
+    class SlowSaves:
+        def __init__(self): self.saved = []
+        async def post(self, url, json, timeout):
+            await asyncio.sleep(0.3 if json["role"] == "human" else 0)
+            self.saved.append(json["role"])
+
+    async def go():
+        spoken_at = []
+
+        class Adapter(_RecordingAdapter):
+            async def speak(self, text, language=None): spoken_at.append(asyncio.get_running_loop().time())
+
+        orch = Orchestrator(Adapter(), "http://test", meeting_slug="call")
+        orch._http = saves = SlowSaves()
+        start = asyncio.get_running_loop().time()
+        await orch.on_speech("Hello Photon", "user:1", True)
+        return spoken_at[0] - start, saves.saved
+
+    waited, saved = asyncio.run(go())
+    assert waited < 0.2
+    assert saved == ["human", "agent"]

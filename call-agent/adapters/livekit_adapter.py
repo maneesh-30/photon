@@ -22,6 +22,8 @@ from livekit.agents import StopResponse
 from livekit.plugins import deepgram, silero
 
 from adapters.base import SessionCallbacks
+from adapters.deepgram_voice import DeepgramVoice
+from small_talk import Turn, classify
 
 log = structlog.get_logger()
 
@@ -97,7 +99,17 @@ _SCREEN_FRAME_MAX_DIM = 1024
 # spends time in the case where the alternative is answering half a
 # question. The min is lowered slightly because a confidently-finished
 # sentence should not wait at all on a live call.
-_ENDPOINTING = {"min_delay": 0.25, "max_delay": 6.0}
+#
+# 4s, not the earlier 6s: the detector is also unsure about short lines that
+# ARE finished ("How are you?" scored 0.27), and each of those paid the full
+# wait in silence.
+_ENDPOINTING = {"min_delay": 0.25, "max_delay": 4.0}
+
+# A greeting is recognised by its words, so it need not wait for the detector.
+# Just long enough to notice the caller carrying on: "Hello Photon ... why does".
+_GREETING_QUIET_SECONDS = 0.7
+
+_DEEPGRAM_VOICE = "aura-2-thalia-en"
 
 
 class _InterceptAgent(agents.Agent):
@@ -105,7 +117,7 @@ class _InterceptAgent(agents.Agent):
     always prevents LiveKit's own (unconfigured) LLM node from also trying
     to generate a reply — this agent never composes an answer itself."""
 
-    def __init__(self, callbacks: SessionCallbacks, speaker_id_fn):
+    def __init__(self, callbacks: SessionCallbacks, speaker_id_fn, on_turn_finished=lambda: None):
         super().__init__(instructions="unused — this agent never generates its own replies")
         self._callbacks = callbacks
         # A callable, not a fixed string: who is speaking changes during a
@@ -116,8 +128,10 @@ class _InterceptAgent(agents.Agent):
         # said. Everything that depends on identity (transcripts,
         # per-speaker source scoping) was wrong because of it.
         self._speaker_id_fn = speaker_id_fn
+        self._on_turn_finished = on_turn_finished
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
+        self._on_turn_finished()
         text = (new_message.text_content or "").strip()
         if text:
             await self._callbacks.on_speech(text, self._speaker_id_fn(), is_final=True)
@@ -140,8 +154,17 @@ class LiveKitAdapter:
         self._session: agents.AgentSession | None = None
         self._screen_task: asyncio.Task | None = None
         self._tts = None
+        self._voice: DeepgramVoice | None = None
+        self._heard: list[str] = []
+        self._words_pending = False
+        self._greeting_timer: asyncio.TimerHandle | None = None
         self._tts_language: str | None = None
         self._voice_stack = (voice_stack or VOICE_STACK).strip().lower()
+        if self._voice_stack == "sarvam" and not os.environ.get("SARVAM_API_KEY"):
+            # A call set to "Multilingual" on a deployment with no Sarvam key.
+            # Answering in English beats never joining the call.
+            log.warning("livekit_adapter.no_sarvam_key", using="deepgram")
+            self._voice_stack = "deepgram"
         self._org_name = org_name
         self._agent_name = agent_name
 
@@ -160,18 +183,14 @@ class LiveKitAdapter:
             from livekit.plugins import sarvam
 
             log.info("livekit_adapter.tts", vendor="sarvam", model=SARVAM_TTS_MODEL,
-        if self._voice_stack == "sarvam" and not os.environ.get("SARVAM_API_KEY"):
-            # A call set to "Multilingual" on a deployment with no Sarvam key.
-            # Answering in English beats never joining the call.
-            log.warning("livekit_adapter.no_sarvam_key", using="deepgram")
-            self._voice_stack = "deepgram"
                      speaker=SARVAM_TTS_SPEAKER)
             kwargs = {"model": SARVAM_TTS_MODEL, "target_language_code": "en-IN"}
             if SARVAM_TTS_SPEAKER:
                 kwargs["speaker"] = SARVAM_TTS_SPEAKER
             return sarvam.TTS(**kwargs)
-        log.info("livekit_adapter.tts", vendor="deepgram", model="aura-2-thalia-en")
-        return deepgram.TTS(model="aura-2-thalia-en")
+        log.info("livekit_adapter.tts", vendor="deepgram", model=_DEEPGRAM_VOICE)
+        self._voice = DeepgramVoice(_DEEPGRAM_VOICE)
+        return deepgram.TTS(model=_DEEPGRAM_VOICE)
 
     async def start(self) -> None:
         await self._ctx.connect()
@@ -208,8 +227,12 @@ class LiveKitAdapter:
         # it shows up as the agent answering half a question, which reads
         # as a model problem rather than a timing one.
         log.info("livekit_adapter.endpointing", **_ENDPOINTING)
-        agent = _InterceptAgent(self._callbacks, speaker_id_fn=self._current_speaker_id)
+        agent = _InterceptAgent(
+            self._callbacks, speaker_id_fn=self._current_speaker_id, on_turn_finished=self._turn_finished
+        )
 
+        self._session.on("user_input_transcribed", self._on_transcribed)
+        self._session.on("user_state_changed", self._on_user_state)
         self._ctx.room.on("track_subscribed", self._on_track_subscribed)
         self._ctx.room.on("data_received", self._on_data_received)
         # `track_subscribed` only fires for tracks that arrive AFTER this
@@ -227,6 +250,55 @@ class LiveKitAdapter:
             room_input_options=agents.RoomInputOptions(video_enabled=True),
         )
         await self.announce(announcement_for(self._org_name, self._agent_name))
+
+    def _on_transcribed(self, event) -> None:
+        if not event.transcript.strip():
+            return
+        # Words still being transcribed belong to this turn; do not end it early.
+        self._words_pending = not event.is_final
+        if event.is_final:
+            self._heard.append(event.transcript.strip())
+        self._answer_greeting_soon()
+
+    def _on_user_state(self, event) -> None:
+        if event.new_state == "speaking":
+            self._cancel_greeting_timer()
+            self._session.update_options(endpointing_opts=dict(_ENDPOINTING))
+        else:
+            self._answer_greeting_soon()
+
+    def _cancel_greeting_timer(self) -> None:
+        if self._greeting_timer is not None:
+            self._greeting_timer.cancel()
+            self._greeting_timer = None
+
+    def _answer_greeting_soon(self) -> None:
+        self._cancel_greeting_timer()
+        if self._words_pending or self._session.user_state == "speaking":
+            return
+        if classify(" ".join(self._heard)) is Turn.GREETING:
+            self._greeting_timer = asyncio.get_running_loop().call_later(
+                _GREETING_QUIET_SECONDS, self._end_turn_now
+            )
+
+    def _end_turn_now(self) -> None:
+        self._greeting_timer = None
+        try:
+            # Committing alone is not enough: the SDK asks its detector again and
+            # would still sit out max_delay. Put back as soon as the turn ends.
+            self._session.update_options(
+                endpointing_opts={**_ENDPOINTING, "max_delay": _ENDPOINTING["min_delay"]}
+            )
+            # Zero waits: the words are already transcribed, that is how we got here.
+            self._session.commit_user_turn(transcript_timeout=0.0, stt_flush_duration=0.0)
+        except Exception as exc:  # noqa: BLE001 - the normal end-of-turn still applies
+            log.warning("livekit_adapter.early_commit_failed", error=str(exc))
+
+    def _turn_finished(self) -> None:
+        self._heard.clear()
+        self._words_pending = False
+        self._cancel_greeting_timer()
+        self._session.update_options(endpointing_opts=dict(_ENDPOINTING))
 
     def _current_speaker_id(self) -> str:
         """Identity of the participant the session is actually listening to.
@@ -375,7 +447,29 @@ class LiveKitAdapter:
             log.warning("livekit_adapter.speak_before_start", text=text)
             return
         self._retarget_tts(language)
-        self._session.say(text)
+        if self._voice is None:
+            self._session.say(text)
+        else:
+            self._session.say(text, audio=self._voice.frames(text, self._plugin_frames))
+
+    async def _plugin_frames(self, text: str):
+        async with self._tts.synthesize(text) as stream:
+            async for event in stream:
+                yield event.frame
+
+    async def prepare_phrases(self, phrases: list[str]) -> None:
+        """Best-effort: a line that is not ready is simply fetched when needed."""
+        if self._voice is None:
+            return
+        try:
+            await self._voice.prepare(phrases)
+            log.info("livekit_adapter.phrases_ready", count=len(phrases))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("livekit_adapter.phrases_failed", error=type(exc).__name__)
+
+    async def aclose(self) -> None:
+        if self._voice is not None:
+            await self._voice.aclose()
 
     def _retarget_tts(self, language: str | None) -> None:
         """Point the TTS at the caller's language before speaking.

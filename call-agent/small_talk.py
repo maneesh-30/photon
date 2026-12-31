@@ -56,7 +56,8 @@ _GREETING_INDIC = re.compile(
 )
 
 _GREETING = re.compile(
-    r"^(hi|hey|hello|heya|yo|good (morning|afternoon|evening)|greetings)\b"
+    r"^(hi|hey|hello|heya|yo|good (morning|afternoon|evening)|greetings"
+    r"|how are (you|things)( doing| going| today)?)\b"
     r"[\s,.!-]*(photon\b)?[\s,.!-]*"
     r"(how are (you|things|we) ?(doing|going)?|how'?s it going|how do you do|what'?s up|you there|are you there)?"
     r"[\s,.!?-]*$",

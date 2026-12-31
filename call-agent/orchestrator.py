@@ -91,14 +91,14 @@ HISTORY_TURNS = 6
 # tool call that takes a moment, give a brief spoken acknowledgment first so
 # there's no dead air".
 #
-# 1.5s. A normal turn is ~2.5-3.5s, so this fires on most of them — which is
+# 0.8s. A normal turn is ~2.5-3.5s, so this fires on most of them — which is
 # the intent: the silence is what reads as the agent having missed the
 # question. Raise it toward 2.5s if that proves chatty on a real call, or set
 # AGENT_ACK_AFTER_SECONDS=0 to switch it off.
 #
 # It does NOT make the answer later: the filler is spoken while the brain-api
 # call is still in flight, not before it starts.
-ACK_AFTER_SECONDS = float(os.environ.get("AGENT_ACK_AFTER_SECONDS", "1.5"))
+ACK_AFTER_SECONDS = float(os.environ.get("AGENT_ACK_AFTER_SECONDS", "0.8"))
 
 # Once "checking, one moment" has been said, hold the answer briefly rather
 # than letting it tread on the heels of the filler. LiveKit queues speech, so
@@ -164,6 +164,7 @@ class Orchestrator:
     ):
         self.adapter = adapter
         self.brain_api_url = brain_api_url.rstrip("/")
+        self._transcript_lock = asyncio.Lock()  # keeps saved lines in spoken order
         # The LiveKit room name IS the meeting slug (abcd-efgh), so the
         # room, the share link and the transcript are one identifier.
         self.meeting_slug = meeting_slug
@@ -206,10 +207,12 @@ class Orchestrator:
         )
         log.info("orchestrator.speech_finalized", speaker_id=speaker_id, text=text)
 
-        await self._record_transcript("human", speaker_name, text, speaker_id)
-
-        await self._handle_turn(
-            self._wake_word.sub("", text.strip(), count=1).strip() or text, history=history
+        # Together, so the caller never waits for their own words to be saved.
+        await asyncio.gather(
+            self._record_transcript("human", speaker_name, text, speaker_id),
+            self._handle_turn(
+                self._wake_word.sub("", text.strip(), count=1).strip() or text, history=history
+            ),
         )
 
     async def _record_transcript(
@@ -219,16 +222,17 @@ class Orchestrator:
         if not self.meeting_slug:
             return
         try:
-            await self._http.post(
-                f"{self.brain_api_url}/api/meetings/{self.meeting_slug}/transcript",
-                json={
-                    "role": role,
-                    "speaker_name": speaker_name,
-                    "speaker_identity": speaker_identity,
-                    "text": text,
-                },
-                timeout=10.0,
-            )
+            async with self._transcript_lock:
+                await self._http.post(
+                    f"{self.brain_api_url}/api/meetings/{self.meeting_slug}/transcript",
+                    json={
+                        "role": role,
+                        "speaker_name": speaker_name,
+                        "speaker_identity": speaker_identity,
+                        "text": text,
+                    },
+                    timeout=10.0,
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning("orchestrator.transcript_write_failed", error=str(exc))
 
@@ -418,12 +422,12 @@ class Orchestrator:
             self.state.transcript.append(
                 {"role": "agent", "speaker_id": self.agent_name, "text": spoken, "ts": time.time()}
             )
-            await self._record_transcript("agent", self.agent_name, spoken)
             # The sound is added last, to the spoken copy only — the
             # transcript and the browser both keep the clean answer.
             await self.adapter.speak(
                 with_thinking_sound(spoken, language, self.state.spoken_turns), language=language
             )
+            await self._record_transcript("agent", self.agent_name, spoken)
             self.state.spoken_turns += 1
         else:
             log.warning("orchestrator.empty_answer", question=question, result=result)
@@ -448,8 +452,8 @@ class Orchestrator:
                                         "confidence": "high", "abstained": False, "escalation": None,
                                         "tool_trace": []}})
         if answer:
-            await self._record_transcript("agent", self.agent_name, answer)
             await self.adapter.speak(answer, language=language)
+            await self._record_transcript("agent", self.agent_name, answer)
 
     async def _ask_brain(
         self,

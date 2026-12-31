@@ -6,7 +6,10 @@ and the whole feature failed with no error anywhere — only a
 
 These are static/signature checks, so they run with no LiveKit room.
 """
-import ast, inspect, os, sys
+import ast
+import inspect
+import os
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
