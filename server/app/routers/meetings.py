@@ -33,6 +33,7 @@ from app.models import (
     Workspace,
     WorkspaceRole,
 )
+from app.services.call_summary import build_summary
 from app.services.meeting_slug import new_slug, normalise
 
 router = APIRouter()
@@ -111,13 +112,12 @@ async def create_meeting(
 async def list_meetings(
     session: AsyncSession = Depends(get_session),
     workspace: Workspace = Depends(get_current_workspace),
+    spoken: bool = Query(default=False, description="Only calls where something was said"),
 ):
-    result = await session.execute(
-        select(Meeting)
-        .where(Meeting.workspace_id == workspace.id)
-        .order_by(Meeting.created_at.desc())
-        .limit(50)
-    )
+    query = select(Meeting).where(Meeting.workspace_id == workspace.id)
+    if spoken:
+        query = query.where(Meeting.id.in_(select(TranscriptEntry.meeting_id)))
+    result = await session.execute(query.order_by(Meeting.created_at.desc()).limit(50))
     return result.scalars().all()
 
 
@@ -258,6 +258,32 @@ async def _feed_whisper(session, meeting, payload, speaker_user_id) -> None:
         structlog.get_logger().warning("meetings.whisper_feed_failed", error=str(exc))
 
 
+async def _call_for_member(session: AsyncSession, slug: str, user: User) -> tuple[Meeting, list]:
+    """A call and everything said in it, for members of its workspace only.
+
+    The room is discoverable by code; what was SAID in it is not.
+    """
+    meeting = await _meeting_by_slug(session, slug)
+    if not await membership_for(session, meeting.workspace_id, user.id):
+        raise HTTPException(status_code=404, detail="No meeting with that code")
+    result = await session.execute(
+        select(TranscriptEntry)
+        .where(TranscriptEntry.meeting_id == meeting.id)
+        .order_by(TranscriptEntry.created_at)
+    )
+    return meeting, result.scalars().all()
+
+
+@router.get("/{slug}/summary")
+async def call_summary(
+    slug: str,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """The questions asked on a call, with their answers and sources."""
+    return build_summary(*await _call_for_member(session, slug, current_user))
+
+
 @router.get("/{slug}/transcript.md", response_class=PlainTextResponse)
 async def transcript_markdown(
     slug: str,
@@ -271,17 +297,7 @@ async def transcript_markdown(
     people and the agent all speak during a call, and concurrent
     read-modify-write on a single text column loses lines silently.
     """
-    meeting = await _meeting_by_slug(session, slug)
-    if not await membership_for(session, meeting.workspace_id, current_user.id):
-        # The room is discoverable by code; what was SAID in it is not.
-        raise HTTPException(status_code=404, detail="No meeting with that code")
-
-    result = await session.execute(
-        select(TranscriptEntry)
-        .where(TranscriptEntry.meeting_id == meeting.id)
-        .order_by(TranscriptEntry.created_at)
-    )
-    entries = result.scalars().all()
+    meeting, entries = await _call_for_member(session, slug, current_user)
 
     lines = [
         f"# {meeting.title or 'Meeting'} — {meeting.slug}",
