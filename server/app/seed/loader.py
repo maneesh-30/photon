@@ -23,12 +23,12 @@ from functools import lru_cache
 from pathlib import Path
 
 import structlog
-from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
+from qdrant_client.models import Distance, Filter, PointStruct, VectorParams
 from sqlmodel import Session, create_engine, select
 
 from app.config import get_settings
-from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant
-from app.models import Job, JobStatus, Repo, RepoSourceType, RepoStatus
+from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant, search_points
+from app.models import Job, Repo, RepoSourceType, RepoStatus
 from app.tasks.ingestion import run_ingestion
 
 log = structlog.get_logger()
@@ -300,14 +300,7 @@ async def kb_search(kind: str, query: str, top_k: int = 6, query_filter: Filter 
     collection = KB_COLLECTIONS[kind]
 
     def _search():
-        vec = embed_texts([query], input_type="query")[0]
-        hits = get_qdrant().search(
-            collection_name=collection,
-            query_vector=vec,
-            limit=top_k,
-            query_filter=query_filter,
-            with_payload=True,
-        )
+        hits = search_points(collection, query, query_filter, top_k)
         return [{"payload": h.payload, "score": h.score} for h in hits if h.payload]
 
     return await asyncio.get_event_loop().run_in_executor(None, _search)

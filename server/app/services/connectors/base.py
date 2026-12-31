@@ -14,7 +14,7 @@ from typing import Protocol
 import structlog
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 
-from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant
+from app.core.embedding.embedder import VECTOR_SIZE, embed_for_index, get_qdrant, search_points
 
 log = structlog.get_logger()
 
@@ -62,7 +62,7 @@ def index_items(workspace_id: str, provider: str, resource_id: str, items: list[
     client = get_qdrant()
     for start in range(0, len(items), _EMBED_BATCH):
         batch = items[start : start + _EMBED_BATCH]
-        vectors = embed_texts([f"{i.get('title','')}\n{i['text']}"[:4000] for i in batch])
+        vectors, mark = embed_for_index([f"{i.get('title','')}\n{i['text']}"[:4000] for i in batch])
         client.upsert(
             collection_name=COLLECTION,
             points=[
@@ -81,6 +81,7 @@ def index_items(workspace_id: str, provider: str, resource_id: str, items: list[
                         "url": i.get("url", ""),
                         "text": i["text"][:4000],
                         **(i.get("meta") or {}),
+                        **mark,
                     },
                 )
                 for v, i in zip(vectors, batch)
@@ -92,17 +93,16 @@ def index_items(workspace_id: str, provider: str, resource_id: str, items: list[
 
 def search(workspace_id: str, provider: str, query: str, limit: int = 8) -> list[dict]:
     ensure_collection()
-    vector = embed_texts([query], input_type="query")[0]
-    hits = get_qdrant().search(
-        collection_name=COLLECTION,
-        query_vector=vector,
-        query_filter=Filter(
+    hits = search_points(
+        COLLECTION,
+        query,
+        Filter(
             must=[
                 FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id)),
                 FieldCondition(key="provider", match=MatchValue(value=provider)),
             ]
         ),
-        limit=limit,
+        limit,
     )
     return [{**h.payload, "score": h.score} for h in hits]
 

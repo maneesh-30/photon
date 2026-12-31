@@ -19,7 +19,7 @@ import httpx
 import structlog
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 
-from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant
+from app.core.embedding.embedder import VECTOR_SIZE, embed_for_index, get_qdrant, search_points
 
 log = structlog.get_logger()
 
@@ -173,7 +173,7 @@ def index_messages(
     client_q = get_qdrant()
     for start in range(0, len(texts), _EMBED_BATCH):
         chunk_texts = texts[start : start + _EMBED_BATCH]
-        vectors = embed_texts(chunk_texts)
+        vectors, mark = embed_for_index(chunk_texts)
         client_q.upsert(
             collection_name=COLLECTION,
             points=[
@@ -182,7 +182,7 @@ def index_messages(
                     # re-sync UPDATES a message rather than duplicating it.
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{workspace_id}:{channel_id}:{p['ts']}")),
                     vector=v,
-                    payload=p,
+                    payload={**p, **mark},
                 )
                 for v, p in zip(vectors, payloads[start : start + _EMBED_BATCH])
             ],
@@ -197,13 +197,7 @@ def search(workspace_id: str, query: str, channel: Optional[str] = None, limit: 
     must = [FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]
     if channel:
         must.append(FieldCondition(key="channel", match=MatchValue(value=channel.lstrip("#"))))
-    vector = embed_texts([query], input_type="query")[0]
-    hits = get_qdrant().search(
-        collection_name=COLLECTION,
-        query_vector=vector,
-        query_filter=Filter(must=must),
-        limit=limit,
-    )
+    hits = search_points(COLLECTION, query, Filter(must=must), limit)
     return [{**h.payload, "score": h.score} for h in hits]
 
 

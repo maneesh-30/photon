@@ -20,7 +20,7 @@ import httpx
 import structlog
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 
-from app.core.embedding.embedder import VECTOR_SIZE, embed_texts, get_qdrant
+from app.core.embedding.embedder import VECTOR_SIZE, embed_for_index, get_qdrant, search_points
 
 log = structlog.get_logger()
 
@@ -189,7 +189,7 @@ def index_issues(workspace_id: str, project_key: str, issues: list[dict]) -> int
 
     client_q = get_qdrant()
     for start in range(0, len(texts), _EMBED_BATCH):
-        vectors = embed_texts(texts[start : start + _EMBED_BATCH])
+        vectors, mark = embed_for_index(texts[start : start + _EMBED_BATCH])
         client_q.upsert(
             collection_name=COLLECTION,
             points=[
@@ -199,7 +199,7 @@ def index_issues(workspace_id: str, project_key: str, issues: list[dict]) -> int
                     # agent might still cite.
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{workspace_id}:{p['issue_key']}")),
                     vector=v,
-                    payload=p,
+                    payload={**p, **mark},
                 )
                 for v, p in zip(vectors, payloads[start : start + _EMBED_BATCH])
             ],
@@ -213,10 +213,7 @@ def search(workspace_id: str, query: str, project_key: Optional[str] = None, lim
     must = [FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]
     if project_key:
         must.append(FieldCondition(key="project_key", match=MatchValue(value=project_key)))
-    vector = embed_texts([query], input_type="query")[0]
-    hits = get_qdrant().search(
-        collection_name=COLLECTION, query_vector=vector, query_filter=Filter(must=must), limit=limit
-    )
+    hits = search_points(COLLECTION, query, Filter(must=must), limit)
     return [{**h.payload, "score": h.score} for h in hits]
 
 
