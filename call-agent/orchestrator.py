@@ -151,6 +151,24 @@ class TurnState:
         return [{"role": t["role"], "text": t["text"]} for t in self.transcript[-limit:]]
 
 
+def answer_details(question: str, result: dict) -> dict:
+    """What the call summary keeps of an answer: the sources it cited, in order,
+    not everything the search returned."""
+    answer = result.get("answer") or ""
+    found = {
+        e["id"]: {"source_type": e["source_type"], "locator": e["locator"]}
+        for call in result.get("tool_trace") or []
+        for e in call.get("evidence") or []
+    }
+    cited = dict.fromkeys(re.findall(r"ev_[0-9a-f]+", answer))
+    return {
+        "question": question,
+        "answer": answer,
+        "answered": not result.get("abstained") and result.get("confidence") != "low",
+        "sources": [found[i] for i in cited if i in found],
+    }
+
+
 class Orchestrator:
     """Implements SessionCallbacks. Holds no transport objects of its own —
     just a TransportAdapter reference to act through."""
@@ -216,7 +234,12 @@ class Orchestrator:
         )
 
     async def _record_transcript(
-        self, role: str, speaker_name: str, text: str, speaker_identity: str | None = None
+        self,
+        role: str,
+        speaker_name: str,
+        text: str,
+        speaker_identity: str | None = None,
+        details: dict | None = None,
     ) -> None:
         """Best-effort: a transcript write must never delay or break a call."""
         if not self.meeting_slug:
@@ -230,6 +253,7 @@ class Orchestrator:
                         "speaker_name": speaker_name,
                         "speaker_identity": speaker_identity,
                         "text": text,
+                        "details": details,
                     },
                     timeout=10.0,
                 )
@@ -427,7 +451,9 @@ class Orchestrator:
             await self.adapter.speak(
                 with_thinking_sound(spoken, language, self.state.spoken_turns), language=language
             )
-            await self._record_transcript("agent", self.agent_name, spoken)
+            await self._record_transcript(
+                "agent", self.agent_name, spoken, details=answer_details(question, result)
+            )
             self.state.spoken_turns += 1
         else:
             log.warning("orchestrator.empty_answer", question=question, result=result)

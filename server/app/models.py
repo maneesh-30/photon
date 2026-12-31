@@ -473,6 +473,8 @@ class TranscriptEntry(SQLModel, table=True):
     # tied back to a person without trusting a display name.
     speaker_user_id: Optional[str] = Field(default=None, sa_column=Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True))
     text: str
+    # On the agent's answers only: AnswerDetails, for the call summary.
+    details: Optional[dict] = Field(default=None, sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
@@ -488,11 +490,25 @@ class MeetingRead(SQLModel):
     ended_at: Optional[datetime]
 
 
+class AnswerSource(SQLModel):
+    source_type: str
+    locator: str
+
+
+class AnswerDetails(SQLModel):
+    """What an answer was replying to and which sources it cited."""
+    question: str
+    answer: str = ""
+    answered: bool = True  # False also when Photon was not sure
+    sources: list[AnswerSource] = []
+
+
 class TranscriptEntryCreate(SQLModel):
     role: TranscriptRole = TranscriptRole.HUMAN
     speaker_name: str
     speaker_identity: Optional[str] = None
     text: str
+    details: Optional[AnswerDetails] = None
 
 
 class WhisperStatus(str, Enum):

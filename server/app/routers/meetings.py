@@ -203,6 +203,7 @@ async def append_transcript(
         speaker_identity=payload.speaker_identity,
         speaker_user_id=speaker_user_id,
         text=payload.text,
+        details=payload.details.model_dump() if payload.details else None,
     )
     session.add(entry)
     await session.commit()

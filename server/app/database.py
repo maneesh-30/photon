@@ -88,6 +88,9 @@ async def create_db_and_tables() -> None:
             "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS enabled_sources JSONB"
         ))
         await conn.execute(text(
+            "ALTER TABLE transcript_entries ADD COLUMN IF NOT EXISTS details JSONB"
+        ))
+        await conn.execute(text(
             "ALTER TABLE whisper_sessions ADD COLUMN IF NOT EXISTS webhook_secret VARCHAR"
         ))
         # Sessions created before the column existed have no secret, so their

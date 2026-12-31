@@ -232,7 +232,7 @@ def test_a_thinking_sound_is_spoken_but_never_recorded():
     o = _orch_with(answer_delay=0.0)
     orch_mod.ACK_AFTER_SECONDS = 0
     recorded = []
-    o._record_transcript = lambda role, name, text, ident=None: (recorded.append(text), asyncio.sleep(0))[1]
+    o._record_transcript = lambda role, name, text, ident=None, details=None: (recorded.append(text), asyncio.sleep(0))[1]
     o.state.spoken_turns = 0  # "Hmm," is first in the rotation
     asyncio.run(o._handle_turn("what database does it use?"))
     assert o.adapter.spoken[-1].startswith("Hmm,")
