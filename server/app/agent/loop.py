@@ -240,6 +240,44 @@ _ABSTENTION = {
 
 
 def _no_evidence_abstention(tool_trace: list[dict], language: str | None = None) -> str:
+_SEARCH_FAILED = {
+    "en-IN": "I couldn't search our sources just now. Please ask me again in a moment.",
+    "hi-IN": "मैं अभी जानकारी खोज नहीं पाया। कृपया थोड़ी देर में फिर पूछिए।",
+    "te-IN": "ఇప్పుడు సమాచారం వెతకలేకపోయాను. కాసేపటి తర్వాత మళ్ళీ అడగండి.",
+    "ta-IN": "இப்போது தகவலைத் தேட முடியவில்லை. சிறிது நேரம் கழித்து மீண்டும் கேளுங்கள்.",
+}
+
+
+_MODEL_DOWN = {
+    "en-IN": "I can't explain this in words just now, but the closest thing I found is open beside this.",
+    "hi-IN": "मैं अभी इसे समझा नहीं पा रहा, पर जो सबसे करीब मिला वह साथ में खुला है।",
+    "te-IN": "ఇప్పుడు వివరించలేకపోతున్నాను, కానీ దగ్గరగా దొరికినది పక్కనే ఉంది.",
+    "ta-IN": "இப்போது விளக்க முடியவில்லை, ஆனால் கிடைத்ததில் நெருக்கமானது அருகில் உள்ளது.",
+}
+
+
+def _point_at_evidence(evidence: list[dict], language: str | None) -> dict:
+    """What to say when the search worked and no model is available to answer.
+
+    Better than an error, and still honest: it claims only that this is where
+    to look, and cites it.
+    """
+    said = _MODEL_DOWN.get(language or "en-IN", _MODEL_DOWN["en-IN"])
+    ids = [e["id"] for e in evidence[:3]]
+    return {
+        "answer": f"{said} [{ids[0]}]",
+        "claims": [{"text": said, "evidence_ids": ids}],
+        "abstained": False,
+        "escalation": None,
+    }
+
+
+def _plan_without_a_model(question: str, allowed_tools: set[str] | None) -> list[dict]:
+    """Search the usual places with the question itself."""
+    usual = ("search_code", "search_custom_docs", "search_docs")
+    return [{"tool": t, "args": {"query": question}} for t in usual if allowed_tools is None or t in allowed_tools]
+
+
     """Deliberately does NOT name the tools it tried.
 
     It used to ("I checked search_code, search_docs and found nothing"),
@@ -250,6 +288,9 @@ def _no_evidence_abstention(tool_trace: list[dict], language: str | None = None)
     tool ran at all, which was simply broken English.
     """
     return _ABSTENTION.get(language or "en-IN", _ABSTENTION["en-IN"])
+    # "Nothing found" is only true if something was actually searched.
+    if tool_trace and all("failed" in (t.get("note") or "") for t in tool_trace):
+        return _SEARCH_FAILED.get(language or "en-IN", _SEARCH_FAILED["en-IN"])
 
 
 async def _plan_round(
@@ -586,7 +627,8 @@ async def answer_question(
             # strip, instead of citations pointing at nothing once the
             # tool's raw result is discarded after composition.
             tool_trace.append(
-                {"tool": o["tool"], "args": o["args"], "ms": o["ms"], "evidence": r.get("evidence", [])}
+                {"tool": o["tool"], "args": o["args"], "ms": o["ms"], "evidence": r.get("evidence", []),
+                 **({"note": r.get("note")} if r.get("status") == "error" else {})}
             )
             round_lines.append(
                 f"{o['tool']}({o['args']}) -> status={r.get('status')} "
