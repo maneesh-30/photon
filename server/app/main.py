@@ -40,18 +40,15 @@ class ConnectionManager:
         self._connections.setdefault(repo_id, []).append(ws)
 
     def disconnect(self, repo_id: str, ws: WebSocket):
-        if repo_id in self._connections:
-            self._connections[repo_id].discard(ws) if hasattr(
-                self._connections[repo_id], "discard"
-            ) else None
-            try:
-                self._connections[repo_id].remove(ws)
-            except ValueError:
-                pass
+        sockets = self._connections.get(repo_id, [])
+        if ws in sockets:
+            sockets.remove(ws)
+        if not sockets:
+            self._connections.pop(repo_id, None)
 
     async def broadcast(self, repo_id: str, message: dict):
         dead = []
-        for ws in self._connections.get(repo_id, []):
+        for ws in list(self._connections.get(repo_id, [])):
             try:
                 await ws.send_json(message)
             except Exception:
@@ -107,10 +104,12 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins
-    allow_credentials=True,
-    allow_methods=["*"],  # Allows all methods (GET, POST, PUT, DELETE, OPTIONS)
-    allow_headers=["*"],  # Allows all headers
+    # Any origin may call, because sign-in is a bearer token the page has to
+    # attach itself. No cookies are accepted, so another site cannot act as you.
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # ─── Routers ──────────────────────────────────────────────────────────────────
