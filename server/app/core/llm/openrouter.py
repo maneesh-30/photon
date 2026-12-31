@@ -29,6 +29,10 @@ settings = get_settings()
 _URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # One pooled client for every call instead of httpx.post()'s implicit
+# Extra fields for every request. Some models cannot have reasoning switched
+# off (gemini-3.5-flash-lite is one), so it is a setting and not a constant.
+_EXTRA = {"reasoning": {"enabled": False}} if settings.openrouter_disable_reasoning else {}
+
 # connect-per-call. Measured: the same vision call took ~1.1s on a warm
 # pooled connection in the bench but ~2.0s through the agent, and the
 # difference is a fresh TCP + TLS handshake to OpenRouter every single
@@ -114,6 +118,7 @@ def sync_chat(
     reraise=True,
 )
 def sync_chat_vision(prompt: str, image_bytes: bytes, max_tokens: int = 300, temperature: float = 0.1) -> str:
+        **_EXTRA,
     """Blocking call with one image attached (OpenAI-compatible image_url
     content part, base64 data URI). Run in a thread executor from async code."""
     import base64
@@ -169,3 +174,8 @@ async def stream_chat(prompt: str, max_tokens: int = 2048, temperature: float = 
                 text = delta.get("content")
                 if text:
                     yield text
+        **_EXTRA,
+    backups = [m.strip() for m in settings.openrouter_vision_fallbacks.split(",") if m.strip()]
+    if backups:
+        body["models"] = [body["model"], *backups]
+        **_EXTRA,

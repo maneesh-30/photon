@@ -81,6 +81,19 @@ class Settings(BaseSettings):
     # and the prompt keeps its "do not guess outside the frame" wording.
     openrouter_vision_model: str = "google/gemini-3.5-flash-lite"
 
+    # Comma-separated models OpenRouter tries, in order, when the one above is
+    # busy. Free models are often busy, and then Photon cannot see the screen.
+    openrouter_vision_fallbacks: str = ""
+    # A second provider, used only when OpenRouter refuses or is down (its free
+    # plan stops at 50 requests a day). Any OpenAI-compatible service works;
+    # the defaults are Groq's. Empty key = off. Models are tried in order.
+    backup_llm_api_key: str = Field(default="", alias="BACKUP_LLM_API_KEY")
+    backup_llm_url: str = "https://api.groq.com/openai/v1/chat/completions"
+    backup_llm_models: str = "openai/gpt-oss-120b,openai/gpt-oss-20b"
+    # For models that think before answering unless told not to (Nemotron). It adds
+    # seconds to a spoken answer and eats into max_tokens. Leave off for models
+    # that cannot switch it off (gemini-3.5-flash-lite).
+    openrouter_disable_reasoning: bool = False
     # Voyage AI (embeddings)
     voyage_api_key: str = Field(default="", alias="VOYAGE_API_KEY")
     voyage_embedding_model: str = "voyage-code-3"
