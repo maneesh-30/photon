@@ -149,6 +149,24 @@ derives access from the App's PERMISSIONS, not from OAuth scopes, so
 `scope=user:email` in the authorize URL buys nothing and the call fails
 for any user with a private email — which is the GitHub default.
 
+## Access checks, and what happens when a provider says no (2026-12-31)
+
+Newer than the sections below, which still describe the ask route as open.
+
+- **Naming a workspace or a repo now needs membership**, on `/api/agent/ask`,
+  the tools route and every repo route (`core/workspace.py`). A guest in a call
+  is identified by the call's code and can reach only that call's sources.
+- **A refused search used to read as "nothing found".** Voyage's free plan allows
+  3 requests a minute, so a quick run of questions got confident, false
+  abstentions, and a repo indexed meanwhile was READY with files missing.
+  `core/embedding/keyword.py` (BM25) now stands in for both. It is a fallback
+  only: mixing it into normal ranking was measured and hurt (see below).
+- **OpenRouter's free plan stops at 50 requests a day**, which surfaced as a 500.
+  `sync_chat` now tries `BACKUP_LLM_*`, then raises `ModelUnavailable`, and the
+  loop answers by pointing at the best evidence with low confidence.
+- **Login tokens were signed with a default key from the source.** The key is now
+  derived from `SECRET_KEY`, and production refuses to start without one.
+
 ## Code panel audit — four bugs, three of them in the data
 
 Asked to check the meeting UI's code reference: is the flow right, is the code

@@ -132,7 +132,7 @@ everyone lands in the same place.
 
 ### Reads what your company already wrote
 
-18 tools across the sources a real answer lives in:
+19 tools across the sources a real answer lives in:
 
 | source | what it answers |
 |---|---|

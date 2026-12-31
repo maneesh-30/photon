@@ -165,9 +165,8 @@ record, and the ticket layer.
       Qdrant and Neo4j before the Postgres row goes. Ingestion does the same on
       exit if its repo was deleted mid-run. Not covered: chunks orphaned by
       deletes made before this fix, and the clone under `REPOS_STORAGE_PATH`.
-- [ ] **Real relevance score is discarded.** `embedder.py:127` keeps only
-      `hit.payload`; `tools/code.py:21` fakes a score from rank order. No
-      threshold is possible, so a code question never comes back empty.
+- [x] ~~**Real relevance score is discarded.**~~ Fixed — evidence carries the
+      search or reranker score.
 - [x] ~~**Re-ingest leaves stale chunks.**~~ Fixed — ingest now calls
       `delete_repo_chunks()` before writing, so a re-ingest is authoritative
       rather than additive. Found live: `drillController.ts` held 50 chunks
@@ -178,13 +177,18 @@ record, and the ticket layer.
       both chunked; non-symbol chunks span line ranges they don't contain.
 - [ ] **`find_usages` / `trace_symbol` don't do what they claim** — vector search
       over a phrase, and a file-level import graph, not a call graph.
-- [ ] No Qdrant payload index on `repo_id` / `workspace_id`.
-- [ ] `vector_search` with neither id set searches every tenant — guarded only by
-      callers, not by core.
-- [ ] `/api/query`'s no-evidence path tells the LLM to answer from general
-      knowledge, contradicting the abstain rule (legacy console route only).
-- [ ] `POST /api/agent/ask(/stream)` is still unauthenticated; `workspace_id` is
-      client-asserted (documented demo-scope decision).
+- [x] ~~No Qdrant payload index on `repo_id` / `workspace_id`.~~ Added.
+- [x] ~~`vector_search` with neither id set searches every tenant.~~ It now refuses.
+- [x] ~~Logins were signed with a default key from the source.~~ Fixed — the key
+      comes from `SECRET_KEY`, and production will not start without one.
+- [x] ~~`/api/query`'s no-evidence path answers from general knowledge.~~ Fixed —
+      it now says that nothing matched.
+- [x] ~~`POST /api/agent/ask(/stream)` is unauthenticated.~~ Fixed — naming a
+      workspace or repo needs membership. Guests in a call still ask with the
+      call's code. The tools, files, graph, jobs, notes and query routes check too.
+- [x] ~~A refused search was reported as "nothing found", and a repo indexed
+      while Voyage was refusing lost those files.~~ Fixed — keyword search
+      stands in (`app/core/embedding/keyword.py`).
 - [ ] **A suggestion cannot say "not on the roadmap".** The evidence item
       (Section 4) carries source_type, locator, snippet and score — but not an
       issue's STATE, so a Jira/Linear hit cannot be distinguished between
