@@ -160,6 +160,11 @@ class LiveKitAdapter:
             from livekit.plugins import sarvam
 
             log.info("livekit_adapter.tts", vendor="sarvam", model=SARVAM_TTS_MODEL,
+        if self._voice_stack == "sarvam" and not os.environ.get("SARVAM_API_KEY"):
+            # A call set to "Multilingual" on a deployment with no Sarvam key.
+            # Answering in English beats never joining the call.
+            log.warning("livekit_adapter.no_sarvam_key", using="deepgram")
+            self._voice_stack = "deepgram"
                      speaker=SARVAM_TTS_SPEAKER)
             kwargs = {"model": SARVAM_TTS_MODEL, "target_language_code": "en-IN"}
             if SARVAM_TTS_SPEAKER:
