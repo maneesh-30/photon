@@ -11,6 +11,8 @@
  * so the token has to be reachable from JS. Worth revisiting before real
  * customer data lands.
  */
+import type { Evidence } from "./evidence";
+
 const BASE = process.env.NEXT_PUBLIC_BRAIN_API_URL || "http://localhost:8000";
 
 /** ngrok's free tier answers browser-shaped requests with an HTML
@@ -265,12 +267,30 @@ export type Meeting = {
 export const createMeeting = (title?: string) =>
   api<Meeting>("/api/meetings", { method: "POST", body: JSON.stringify({ title: title ?? null }) });
 
-export const listMeetings = () => api<Meeting[]>("/api/meetings");
+/** Calls where something was said, newest first. */
+export const listSpokenMeetings = () => api<Meeting[]>("/api/meetings?spoken=true");
 
 export const getMeeting = (slug: string) => api<Meeting>(`/api/meetings/${slug}`);
 
-export const transcriptUrl = (slug: string, download = false) =>
-  `${BASE}/api/meetings/${slug}/transcript.md${download ? "?download=true" : ""}`;
+/** Built by server/app/services/call_summary.py from what was said and cited. */
+export type CallSummary = {
+  slug: string;
+  title: string;
+  started_at: string;
+  minutes: number;
+  people: string[];
+  items: {
+    asked_by: string;
+    question: string;
+    answer: string;
+    answered: boolean;
+    sources: Pick<Evidence, "source_type" | "locator">[];
+    at: string;
+  }[];
+  markdown: string;
+};
+
+export const getCallSummary = (slug: string) => api<CallSummary>(`/api/meetings/${slug}/summary`);
 
 
 // ── Call setup ───────────────────────────────────────────────────────────

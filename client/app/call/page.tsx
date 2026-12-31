@@ -9,6 +9,7 @@ import CaptionsBridge from "./CaptionsBridge";
 import CaptionsOverlay from "./CaptionsOverlay";
 import CallSetup from "./CallSetup";
 import CallControls from "./CallControls";
+import CallSummary from "./CallSummary";
 import ConnectSourcePrompt from "./ConnectSourcePrompt";
 import RoomStage from "./RoomStage";
 import AskPanel from "./AskPanel";
@@ -157,6 +158,22 @@ export default function CallPage() {
   const onDisconnected = useCallback(() => {
     setState("idle");
     setTokenData(null);
+  }, []);
+
+  // Hanging up shows what the call came to. Members only: a guest has no
+  // account, and the server would refuse them.
+  const [hungUp, setHungUp] = useState(false);
+  const leave = useCallback(() => {
+    onDisconnected();
+    setHungUp(signedIn);
+  }, [onDisconnected, signedIn]);
+
+  const newCall = useCallback(() => {
+    setHungUp(false);
+    setMeetingCode("");
+    setCaptions([]);
+    setTurns([]);
+    setTraces([]);
   }, []);
 
   const onCaption = useCallback((caption: Caption) => {
@@ -379,7 +396,16 @@ export default function CallPage() {
         />
       )}
 
-      {!inRoom ? (
+      {!inRoom && hungUp ? (
+        <CallSummary slug={meetingCode}>
+          <button onClick={newCall} className="l-btn">
+            New call
+          </button>
+          <button onClick={() => setHungUp(false)} className="l-btn-ghost">
+            Rejoin
+          </button>
+        </CallSummary>
+      ) : !inRoom ? (
         <Lobby
           signedIn={signedIn}
           state={state}
@@ -451,7 +477,7 @@ export default function CallPage() {
                 onToggleCaptions={() => setCaptionsOn((v) => !v)}
                 onOpenAdvanced={() => setPanel("trace")}
                 onCopyCode={copyCode}
-                onLeave={onDisconnected}
+                onLeave={leave}
               />
               {signedIn && <WaitingRoom slug={meetingCode} />}
               {panel === null && (
