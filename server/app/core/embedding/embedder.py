@@ -4,8 +4,11 @@ import uuid
 
 import structlog
 import voyageai
+import requests
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
     Distance,
     VectorParams,
     PointStruct,
@@ -39,9 +42,28 @@ def get_voyage() -> voyageai.Client:
     global _voyage
     if _voyage is None:
         _voyage = voyageai.Client(api_key=settings.voyage_api_key)
+def _voyage_session() -> requests.Session:
+    """One kept-open connection, with one quick second try.
+
+    Voyage closes a connection that sits idle, and the next request on it fails
+    with "Remote end closed connection". Both calls only read, so sending one
+    again is safe. A rate limit (429) is not retried here.
+    """
+    session = requests.Session()
+    retry = Retry(
+        total=2, connect=2, read=1, status=0,
+        allowed_methods=None, respect_retry_after_header=False,
+    )
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
     return _voyage
 
 
+        # The library opens a connection per thread, so a search often paid for
+        # a new one (~0.3s) on both its calls. One shared session keeps it open.
+        voyageai.requestssession = _voyage_session()
 def _ensure_collection(client: QdrantClient) -> None:
     existing = {c.name for c in client.get_collections().collections}
     if COLLECTION not in existing:
