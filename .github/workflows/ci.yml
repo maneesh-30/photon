@@ -1,0 +1,71 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# No AI or voice keys are needed: without them Photon searches by keyword and
+# says it cannot phrase an answer, which is behaviour the tests rely on.
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+      - name: Start Postgres, Redis, Neo4j and Qdrant
+        run: docker compose up -d --wait postgres redis neo4j qdrant
+      - run: pip install -r requirements.txt ruff
+      - run: ruff check .
+      - name: Start the API and the worker
+        run: |
+          nohup uvicorn app.main:app --port 8000 > api.log 2>&1 &
+          nohup celery -A app.tasks.celery_app worker --loglevel=info > worker.log 2>&1 &
+          timeout 90 sh -c 'until curl -sf localhost:8000/health; do sleep 1; done'
+      - run: python -m pytest -q
+      - name: Show the logs if something failed
+        if: failure()
+        run: tail -n 100 api.log worker.log
+
+  call-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: call-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: call-agent/requirements.txt
+      - run: pip install -r requirements.txt pytest pytest-asyncio ruff
+      - run: ruff check .
+      - run: python -m pytest -q
+
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npx tsc --noEmit
