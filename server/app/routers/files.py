@@ -69,10 +69,10 @@ async def get_file(
     # Basic security: ensure path doesn't escape repo root
     repo_root = os.path.realpath(repo.local_path)
     real = os.path.realpath(full_path)
-    if not real.startswith(repo_root):
+    if not real.startswith(repo_root + os.sep):
         raise HTTPException(status_code=403, detail="Path traversal denied")
 
-    with open(full_path, "r", errors="replace") as f:
+    with open(full_path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 
     if end_line == 0:

@@ -213,12 +213,12 @@ async def read_file(path: str, repo_id: str | None = None, start: int | None = N
     full_path = os.path.join(repo.local_path, path.lstrip("/"))
     repo_root = os.path.realpath(repo.local_path)
     real = os.path.realpath(full_path)
-    if not real.startswith(repo_root):
+    if not real.startswith(repo_root + os.sep):
         return tool_error("read_file", "path traversal denied")
     if not os.path.isfile(full_path):
         return tool_result("read_file", [], note=f"file not found: {path}")
 
-    with open(full_path, "r", errors="replace") as f:
+    with open(full_path, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 
     start_line = start or 1
