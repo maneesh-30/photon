@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import Depends, Header, HTTPException, Query, status
+from fastapi import Depends, Header, HTTPException, Query, Request, status
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -60,6 +60,67 @@ async def membership_for(
         )
     )
     return result.scalars().first()
+
+
+async def check_tenant_access(
+    session: AsyncSession,
+    authorization: Optional[str],
+    workspace_id: Optional[str] = None,
+    repo_id: Optional[str] = None,
+) -> None:
+    """Raise unless the caller belongs to the workspace, and to the repo's.
+
+    For routes that also serve callers with no account: they may still name a
+    workspace or a repo, but naming one is not proof of belonging to it. A
+    repo with no workspace is the sample one, which is open to everybody.
+    """
+    from app.models import Repo
+    from app.routers.meetings import _optional_user  # local import to avoid circular
+
+    wanted = {workspace_id} if workspace_id else set()
+    if repo_id:
+        repo = await session.get(Repo, repo_id)
+        if repo and repo.workspace_id:
+            wanted.add(repo.workspace_id)
+    if not wanted:
+        return
+    user = await _optional_user(session, authorization)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in to use this workspace")
+    for wanted_id in wanted:
+        if not await membership_for(session, wanted_id, user.id):
+            # 404, not 403: same reason as get_current_workspace below.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
+
+
+async def require_repo_access(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """Router-wide gate for every route that is about one repo.
+
+    The repo is named in the path or the body, or indirectly by one of its
+    jobs or pins. An id that leads nowhere is left to the route's own 404.
+    """
+    from app.models import Job, Pin
+
+    ids = request.path_params
+    repo_id = ids.get("repo_id")
+    if ids.get("job_id"):
+        job = await session.get(Job, ids["job_id"])
+        repo_id = job.repo_id if job else None
+    elif ids.get("pin_id"):
+        pin = await session.get(Pin, ids["pin_id"])
+        repo_id = pin.repo_id if pin else None
+    elif not repo_id and request.method in ("POST", "PUT", "PATCH"):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        repo_id = body.get("repo_id") if isinstance(body, dict) else None
+    if isinstance(repo_id, str):
+        await check_tenant_access(session, request.headers.get("authorization"), repo_id=repo_id)
 
 
 async def get_current_workspace(

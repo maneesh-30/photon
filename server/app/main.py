@@ -3,13 +3,13 @@ import asyncio
 import json
 import structlog
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 
 from app.config import get_settings
-from app.database import create_db_and_tables
-from app.models import User, LearningPathCache  # ensure tables are registered before create_all
+from app.core.workspace import check_tenant_access, require_repo_access
+from app.database import AsyncSessionLocal, create_db_and_tables
 from app.routers import repos, jobs, query, graph, annotations, files, workspaces, meetings
 from app.routers import auth
 from app.routers import onboarding
@@ -114,19 +114,22 @@ app.add_middleware(
 )
 
 # ─── Routers ──────────────────────────────────────────────────────────────────
+# Only members of a repo's workspace may reach anything that belongs to it.
+repo_members = [Depends(require_repo_access)]
+
 
 app.include_router(repos.router,        prefix="/api/repos",       tags=["repos"])
-app.include_router(jobs.router,         prefix="/api/jobs",        tags=["jobs"])
-app.include_router(query.router,        prefix="/api/query",       tags=["query"])
-app.include_router(graph.router,        prefix="/api/graph",       tags=["graph"])
-app.include_router(annotations.router,  prefix="/api/annotations", tags=["annotations"])
-app.include_router(files.router,        prefix="/api/files",       tags=["files"])
+app.include_router(jobs.router,         prefix="/api/jobs",        tags=["jobs"], dependencies=repo_members)
+app.include_router(query.router,        prefix="/api/query",       tags=["query"], dependencies=repo_members)
+app.include_router(graph.router,        prefix="/api/graph",       tags=["graph"], dependencies=repo_members)
+app.include_router(annotations.router,  prefix="/api/annotations", tags=["annotations"], dependencies=repo_members)
+app.include_router(files.router,        prefix="/api/files",       tags=["files"], dependencies=repo_members)
 app.include_router(auth.router,         prefix="/api/auth",        tags=["auth"])
 app.include_router(workspaces.router,   prefix="/api/workspaces",  tags=["workspaces"])
 app.include_router(meetings.router,     prefix="/api/meetings",    tags=["meetings"])
-app.include_router(onboarding.router,   prefix="/api/repos",       tags=["onboarding"])
-app.include_router(tools.router,        prefix="/api/tools",       tags=["tools"])  # unauthenticated for the demo, see CLAUDE.md
-app.include_router(agent.router,        prefix="/api/agent",       tags=["agent"])  # unauthenticated for the demo, see CLAUDE.md
+app.include_router(onboarding.router,   prefix="/api/repos",       tags=["onboarding"], dependencies=repo_members)
+app.include_router(tools.router,        prefix="/api/tools",       tags=["tools"])
+app.include_router(agent.router,        prefix="/api/agent",       tags=["agent"])
 app.include_router(github_app.router,   prefix="/api/integrations/github", tags=["github"])
 app.include_router(slack_router.router, prefix="/api/integrations/slack",  tags=["slack"])
 app.include_router(jira_router.router,  prefix="/api/integrations/jira",   tags=["jira"])
@@ -149,7 +152,15 @@ if settings.app_env != "production":
 # ─── WebSocket endpoint ───────────────────────────────────────────────────────
 
 @app.websocket("/ws/{repo_id}")
-async def websocket_endpoint(websocket: WebSocket, repo_id: str):
+async def websocket_endpoint(websocket: WebSocket, repo_id: str, token: str = ""):
+    """Live import progress, for members of the repo's workspace. Browsers cannot
+    set headers on a WebSocket, so the sign-in token arrives as `?token=`."""
+    try:
+        async with AsyncSessionLocal() as session:
+            await check_tenant_access(session, f"Bearer {token}", None, repo_id)
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
     await manager.connect(repo_id, websocket)
     try:
         while True:

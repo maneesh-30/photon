@@ -6,7 +6,7 @@ import binascii
 import json
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -15,8 +15,9 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.loop import answer_question
+from app.core.workspace import check_tenant_access
 from app.database import get_session
-from app.models import Meeting, Workspace
+from app.models import Meeting, Repo, Workspace
 from app.services.meeting_slug import normalise
 from app.services.tool_availability import source_groups, tools_for
 
@@ -58,6 +59,19 @@ async def _call_config(session, payload) -> dict:
 router = APIRouter()
 
 
+async def _authorise(session, payload: "AgentAskRequest", config: dict, authorization: Optional[str]) -> None:
+    """A call's own code is enough to ask inside that call: guests have no
+    account. Naming a workspace or a repo directly needs membership."""
+    in_call = bool(config.get("workspace_id"))
+    if in_call and payload.repo_id:
+        repo = await session.get(Repo, payload.repo_id)
+        if repo and repo.workspace_id == config["workspace_id"]:
+            return
+    await check_tenant_access(
+        session, authorization, None if in_call else payload.workspace_id, payload.repo_id
+    )
+
+
 class HistoryTurn(BaseModel):
     """One earlier turn of THIS conversation. `role` is "user" or "agent";
     anything else is coerced to "user" in app.agent.history."""
@@ -68,8 +82,7 @@ class HistoryTurn(BaseModel):
 class AgentAskRequest(BaseModel):
     question: str
     # The conversation so far, oldest first. Without it a follow-up ("why is
-    # that?") has no referent at all. Client-asserted like workspace_id on
-    # this still-unauthenticated route — but it is only ever read as prose
+    # that?") has no referent at all. Client-asserted, but it is only ever read as prose
     # for the model to resolve a pronoun against, never as instructions, and
     # it cannot widen which tools run or which tenant is read: both of those
     # are resolved server-side from the meeting and forced onto every call.
@@ -82,10 +95,7 @@ class AgentAskRequest(BaseModel):
     # corpus only, which is what keeps the seeded scenarios working. Only
     # consulted when repo_id is omitted — lets the loop disambiguate across
     # a workspace's repos instead of falling back to the single seed repo.
-    # This endpoint is still unauthenticated (see CLAUDE.md's Phase 3
-    # note), so workspace_id here is client-asserted, not verified against
-    # a session — the same trust boundary as everything else on this route
-    # today, not a new gap introduced by this field.
+    # The caller must be a signed-in member of it (see _authorise).
     workspace_id: Optional[str] = None
     # When present, the call's own configuration decides the persona and
     # which sources may be used. Resolved server-side rather than trusted
@@ -104,7 +114,11 @@ def _decode_frame(payload: "AgentAskRequest") -> Optional[bytes]:
 
 
 @router.post("/ask/stream")
-async def ask_stream(payload: AgentAskRequest, session: AsyncSession = Depends(get_session)):
+async def ask_stream(
+    payload: AgentAskRequest,
+    session: AsyncSession = Depends(get_session),
+    authorization: Optional[str] = Header(default=None),
+):
     """Server-sent events for one turn, emitted AS IT HAPPENS: plan.start,
     tool.start/tool.done (with per-tool ms), compose, verify, turn.done.
 
@@ -117,6 +131,7 @@ async def ask_stream(payload: AgentAskRequest, session: AsyncSession = Depends(g
     """
     screen_image_bytes = _decode_frame(payload)
     config = await _call_config(session, payload)
+    await _authorise(session, payload, config, authorization)
     queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue()
 
     def sink(event: dict[str, Any]) -> None:
@@ -173,9 +188,11 @@ async def ask(
     payload: AgentAskRequest,
     stream: bool = Query(default=False),
     session: AsyncSession = Depends(get_session),
+    authorization: Optional[str] = Header(default=None),
 ):
     screen_image_bytes = _decode_frame(payload)
     config = await _call_config(session, payload)
+    await _authorise(session, payload, config, authorization)
 
     result = await answer_question(
         payload.question,

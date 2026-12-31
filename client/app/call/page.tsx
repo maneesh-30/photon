@@ -263,9 +263,10 @@ export default function CallPage() {
       // browser also has a workspace selected from the dashboard, use it
       // so the agent can disambiguate across that workspace's repos
       // instead of falling back to the single seed repo. See CLAUDE.md's
-      // multi-repo disambiguation note — the agent endpoint itself is
-      // still unauthenticated, so this is client-asserted, not verified.
-      const workspace_id = getWorkspaceId() || undefined;
+      // multi-repo disambiguation note. The server checks the token, so a
+      // workspace left over from an old sign-in is not sent without one.
+      const token = getToken();
+      const workspace_id = (token && getWorkspaceId()) || undefined;
       // The meeting, when we're in one, outranks the client-asserted
       // workspace: the server resolves the call's configuration from the
       // slug (persona, and which sources are allowed), and a call that was
@@ -274,7 +275,11 @@ export default function CallPage() {
       const meeting_slug = meetingCode.trim() || undefined;
       const res = await fetch(`${BRAIN_API_URL}/api/agent/ask/stream`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "1" },
+        headers: {
+          "Content-Type": "application/json",
+          "ngrok-skip-browser-warning": "1",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ question, workspace_id, meeting_slug, history }),
       });
       if (!res.ok || !res.body) throw new Error(`brain-api returned ${res.status}`);
