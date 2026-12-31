@@ -2,17 +2,23 @@
 thread so the "why" behind a piece of code is traceable to the human
 decision that produced it, not just to the code itself.
 
+Only the Meridian demo repo has the full chain; its commits, PRs and Slack
+are fixtures. Any other repo is answered from its own git log, and stops
+there: citing a fixture for a real repo would be inventing its history.
+
 Every hop is returned as its own evidence item. If a hop can't be found,
 the chain stops there and the tool returns what it has plus a note — it
 never lets an LLM bridge the gap with a plausible-sounding invention.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 
 import structlog
 
-from app.seed.loader import load_commits, load_prs, load_slack
+from app.services.git_history import commits_touching
+from app.seed.loader import REPO_PATH, load_commits, load_prs, load_slack
 from app.tools.code import search_code
 from app.tools.evidence import make_evidence, tool_error, tool_result
 
@@ -35,6 +41,31 @@ async def _locate_file(symbol_or_path: str, repo_id: str) -> tuple[str | None, l
     top = result["evidence"][0]
     file_path = top["locator"].split(":L", 1)[0]
     return file_path, [top]
+
+
+def _load_repo(repo_id: str):
+    from sqlmodel import Session
+
+    from app.database import sync_engine
+    from app.models import Repo
+
+    with Session(sync_engine) as session:
+        return session.get(Repo, repo_id)
+
+
+async def _explain_from_git(repo, file_path: str, evidence: list[dict]) -> dict:
+    """The chain for a real repo: code, then the commits that shaped the file."""
+    commits, problem = await asyncio.to_thread(commits_touching, repo.local_path, file_path)
+    for c in commits:
+        text = f"{c['message']} ({c['author']}, {c['date']}; changed {c['path']})"
+        evidence.append(make_evidence("commit", f"commit:{c['hash'][:12]}", text, 0.9))
+    if problem:
+        return tool_result("explain_why", evidence, note=f"{problem} — chain stops at code")
+    return tool_result(
+        "explain_why",
+        evidence,
+        note="these commits changed this file, not necessarily the exact lines asked about — chain stops at commits",
+    )
 
 
 def _commits_touching(file_path: str) -> list[dict]:
@@ -101,6 +132,12 @@ async def explain_why(symbol_or_path: str, repo_id: str | None = None) -> dict:
     if not code_evidence:
         # symbol_or_path was already a path; add a placeholder locator hop so the file itself is cited
         evidence.append(make_evidence("code", file_path, f"starting point: {file_path}", 1.0))
+
+    repo = await asyncio.to_thread(_load_repo, repo_id)
+    if repo is None:
+        return tool_error("explain_why", f"repo {repo_id} not found")
+    if repo.source_url != REPO_PATH:
+        return await _explain_from_git(repo, file_path, evidence)
 
     commits = _commits_touching(file_path)
     if not commits:
