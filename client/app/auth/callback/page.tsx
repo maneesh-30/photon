@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { setToken } from "@/lib/api";
+import { getToken, setToken, setWorkspaceId } from "@/lib/api";
 
 // GitHub OAuth callback lands here with the token in the URL fragment
 // (#token=...), not a query string — the fragment never leaves the
@@ -16,10 +16,14 @@ export default function AuthCallbackPage() {
     const hash = window.location.hash;
     const match = /token=([^&]+)/.exec(hash);
     if (!match) {
-      setError("Missing token in GitHub sign-in redirect.");
+      // React runs effects twice in development, and the first run has already
+      // stored the token and cleared it from the address.
+      if (getToken()) router.replace("/dashboard");
+      else queueMicrotask(() => setError("Missing token in GitHub sign-in redirect."));
       return;
     }
     setToken(decodeURIComponent(match[1]));
+    setWorkspaceId(null); // it may belong to whoever used this browser before
     // Drop the token from the URL/history before navigating away.
     window.history.replaceState(null, "", window.location.pathname);
     router.replace("/dashboard");
