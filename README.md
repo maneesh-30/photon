@@ -1,82 +1,122 @@
 # Photon
 
+[![tests](https://github.com/maneesh-30/photon/actions/workflows/ci.yml/badge.svg)](https://github.com/maneesh-30/photon/actions/workflows/ci.yml)
+
 > Maintained by maneesh-30.
 
-**Company brain + live call support agent.** Photon indexes a company's
-code, docs, tickets, Slack, Jira and other sources, then answers support
-questions — over a web console or a real live voice call — grounded
-entirely in cited evidence. It never guesses: every claim carries an
-`[ev_xxx]` citation back to a real source, and it abstains rather than
-answer from nothing.
+**An AI engineer that joins your customer calls and answers out loud, from your
+own code, docs and tickets, with a source behind every claim.**
 
-## What it does
+![Photon answering a customer's question during a live call](docs/images/call.jpg)
 
-- **Ingests your own sources**, workspace by workspace: GitHub repos
-  (via a GitHub App — public or private orgs), Slack, Jira, and a
-  generic Linear/Notion/Datadog connector, plus pasted/uploaded custom
-  docs. Nothing is indexed until you explicitly select it.
-- **Answers grounded questions** through an agent loop that plans which
-  tools to call (`search_code`, `search_slack`, `explain_why`,
-  `get_account_logs`, …), executes them, composes an answer, then
-  verifies every claim actually traces back to real evidence before it's
-  shown — a claim that fails verification is stripped, not shown.
-- **Joins live calls** over LiveKit: real-time STT/TTS (Deepgram by
-  default, Sarvam for Indic languages), a waiting room for guests, poke-
-  to-address on multi-party calls, screen-share vision, and a live
-  "advanced" panel showing the pipeline (plan → tools → compose → verify)
-  as it runs.
-- **Multi-tenant from day one**: JWT/GitHub-OAuth login, workspaces with
-  invites and roles (owner/member/viewer), and every tool/query scoped to
-  the calling workspace.
+**[Watch the two-minute demo](docs/photon-demo.mp4)**
 
-## Architecture
+## The problem
 
-```
-client/       Next.js console — login, dashboard, sources, live call UI
-server/       FastAPI "brain" — agent loop, tools, ingestion, all APIs
-call-agent/   LiveKit voice worker — STT/TTS, orchestrates calls against server/
-```
+A customer asks *"if our server is down, does your webhook retry?"* Only the
+engineer who wrote it knows. So engineers sit in calls, or the customer hears
+"let me get back to you".
 
-`call-agent/` and `server/` communicate over plain HTTP only
-(`POST /api/agent/ask(/stream)`); `server/app/agent/` and
-`server/app/tools/` contain **zero transport imports** — the agent loop
-is callable from a script exactly as it is from a live call. `call-agent/`
-has its own Python virtualenv, deliberately separate from `server/`'s
-(see [Setup](#setup) — a dependency conflict otherwise).
+A chatbot does not fix this. It cannot join a call, and when it does not know, it
+makes something up. In front of a customer, a confident wrong answer is worse
+than none.
 
-### Data stores (via `docker-compose.yml`)
+## What Photon does
 
-| Store | Used for |
+| | |
 |---|---|
-| PostgreSQL | Users, workspaces, repos, meetings, connections |
-| Qdrant | Vector search — code chunks, docs, tickets, Slack, connector items |
-| Neo4j | Code structure graph (symbols, imports, call sites) |
-| Redis | Celery broker (ingestion/sync jobs) + pub/sub (job progress) |
+| **Joins the call and speaks** | A voice in the room, with live captions. Interrupt it and it stops. |
+| **Proves every answer** | Each claim links to a file and line, commit, ticket or message. |
+| **Says "I don't know"** | No evidence, no answer. A claim that cites nothing real is removed before it is spoken. |
+| **Explains why, not just what** | `explain_why` follows code → commit → ticket → the discussion that decided it. |
+| **Sees the shared screen** | Reads an error message off a customer's screen and uses it as evidence. |
+| **Speaks four languages** | English, Hindi, Telugu and Tamil, detected as people talk. |
+| **Whispers** | In someone else's meeting, it sends answers privately to your team only. |
+| **Remembers** | Follow-up questions work, and earlier calls can be cited. |
 
-## Repo layout
+| Why does this exist? Every hop is shown | It reads the customer's screen |
+|---|---|
+| ![The chain from code to commit behind an answer](docs/images/provenance.jpg) | ![A shared checkout page showing an error](docs/images/screen-share.jpg) |
+| **It refuses to guess** | **Whisper: only your team sees this** |
+| ![Photon declining to answer a question it has no source for](docs/images/abstain.jpg) | ![A private suggested answer with its sources](docs/images/whisper.jpg) |
 
+## How it works
+
+```mermaid
+flowchart LR
+    caller([People on a call]) <-->|voice, video, screen| lk[LiveKit]
+    lk <--> agent["call-agent<br/>speech in and out"]
+    web["client<br/>Next.js website"] <--> lk
+    agent -->|question| brain
+    web -->|question| brain
+    subgraph brain["server · FastAPI"]
+        plan[Plan] --> tools["Search<br/>19 tools, in parallel"] --> compose[Write the answer] --> verify["Verify<br/>every citation"]
+    end
+    tools --> q[(Qdrant<br/>meaning)]
+    tools --> n[(Neo4j<br/>code structure)]
+    tools --> p[(Postgres<br/>accounts, calls)]
+    src["GitHub · Slack · Jira · Notion<br/>Linear · Datadog · your docs"] -->|Celery worker| q
 ```
-client/app/
-  login/                Sign in / sign up, GitHub OAuth
-  dashboard/             Workspace switcher, sources, repo list, members
-  call/                  Live call UI — video, captions, evidence panel, trace panel
-  api/livekit-token/     Server-side LiveKit token minting
 
-server/app/
-  agent/                 loop.py, prompts.py, verifier.py — the planning/answer loop
-  tools/                 search_code, search_slack, explain_why, get_account, …
-  routers/               auth, workspaces, repos, meetings, agent, connectors, mock, …
-  services/connectors/   Shared Linear/Notion/Datadog connector implementation
-  mock/                  "Mock" testing data (dashboard button) — see below
-  seed/                  Fictional "Meridian" demo corpus, used by the eval harness
+One question goes through four steps:
 
-call-agent/
-  orchestrator.py        Turn handling, transcript, screen-frame buffering
-  adapters/               TransportAdapter contract + the LiveKit implementation
-  worker.py               Entry point (`python3 worker.py dev`)
-```
+1. **Plan.** The model picks which tools to call. Code-only questions follow fixed
+   rules instead, which saves a round trip of about 1.7 s.
+2. **Search.** Tools run in parallel. Code search takes 20 candidates by meaning,
+   then a reranker reads each one against the question.
+3. **Write.** The model answers using only the evidence it was given.
+4. **Verify.** Plain code, not AI, checks each citation against the evidence that
+   was really fetched, removes what fails and lowers the confidence.
 
-## Setup
+### Design decisions
+
+| Decision | Why |
+|---|---|
+| The verifier is ordinary code | A model checking a model can be wrong in the same way twice. |
+| Workspace ids are set by the server, never by the model | A bad guess must not be able to read another customer's data. |
+| The answer engine knows nothing about calls | `server/app/agent` has no voice or video imports, so the same code serves a call, the website and the tests. |
+| The voice worker is a separate process | Its libraries conflict with the server's, and a crash there cannot take the server down. |
+| Every outside service can fail | See the next table. |
+
+### When something breaks
+
+| If this fails | Photon does this |
+|---|---|
+| The embedding service refuses | Searches by keyword, and still indexes new files |
+| The AI model is down or out of quota | Tries a backup provider, then points to the closest source and says it cannot explain it right now |
+| Every search fails | Says the search failed, instead of "nothing found" |
+| The reranker fails | Keeps the original order |
+| The voice service is slow | Races a second request, then switches method |
+| The voice worker dies | Restarts by itself in seconds |
+
+## Results
+
+Measured by the accuracy check in [`server/evals`](server/evals) on a fictional
+company's code, docs, tickets and chat, with the default model
+(`gemini-3.5-flash-lite`). Other models score differently.
+
+| Measure | Result |
+|---|---|
+| Standard questions: right tool, right facts, abstains when it should, real citations | **24 / 24** |
+| Hard questions | **15 / 16** |
+| Time to write an answer (speech adds to this) | **2.1 s** median, 2.2 s at the 90th percentile |
+| Right code ranked first, before → after reranking | 2 of 8 → **6 of 8** |
+
+Every question scored is in the repo, and the check can be rerun with one command
+(see [Testing](#testing)). The model varies between runs: most score 24, and
+the log records some as low as 20.
+
+## Security
+
+- Every workspace is separate. Someone who is not a member gets "not found",
+  never a hint that it exists. [`test_tenancy.py`](server/tests/test_tenancy.py)
+  and [`test_signed_out_access.py`](server/tests/test_signed_out_access.py) try to
+  break this over real HTTP.
+- Guests wait outside a call until a member lets them in, checked on the server.
+- Connector credentials are encrypted, and are never sent back by the API.
+- Production refuses to start without a real `SECRET_KEY`.
+
+## Try it
 
 **Prerequisites**: Docker, Python 3.12 (not 3.13 — `voyageai` has no 3.13
 wheel), Node 18+.
@@ -89,7 +129,6 @@ docker compose up -d
 cd server
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-pip install greenlet   # transitive dep of the async SQLAlchemy engine, not pinned
 cp .env.example .env   # fill in the keys below
 uvicorn app.main:app --reload --port 8000
 
@@ -114,27 +153,39 @@ cp .env.example .env
 python3 worker.py dev
 ```
 
-### Environment variables
+**On Windows**, create the virtual environments with `py -3.12 -m venv .venv`
+and activate them with `.venv\Scripts\activate`. After the one-time installs and
+`.env` files above, start and stop everything with one command:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1        # start
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1 stop
+```
+
+Then open http://localhost:3000 and create an account. **No accounts to connect?**
+Press *Try with mock data* on the dashboard. It loads small samples, clearly marked
+`[MOCK]`, through the same code a real connection uses.
+
+You need free keys from [LiveKit](https://livekit.io), [Deepgram](https://deepgram.com),
+[OpenRouter](https://openrouter.ai) and [Voyage AI](https://voyageai.com).
+
+<details>
+<summary><b>All settings</b></summary>
 
 **`server/.env`**
 
 | Variable | Purpose |
 |---|---|
-| `SECRET_KEY` | JWT signing + Fernet key for encrypted connector credentials |
+| `SECRET_KEY` | Signs logins and encrypts connector credentials. Any long random text; required in production |
 | `POSTGRES_*` / `REDIS_URL` / `QDRANT_HOST` / `QDRANT_PORT` | Data store connections |
-| `GEMINI_API_KEY`, `VOYAGE_API_KEY` | Embeddings |
-| `OPENROUTER_API_KEY` | All text/vision LLM calls (plan, compose, vision) — see note below |
+| `VOYAGE_API_KEY` | Embeddings and reranking. Without it, search falls back to keywords |
+| `OPENROUTER_API_KEY` | All text/vision LLM calls (plan, compose, vision) |
+| `BACKUP_LLM_API_KEY` | Optional. A second provider (Groq by default), used only when OpenRouter refuses |
 | `GITHUB_TOKEN` | Fallback token for public-repo cloning |
 | `GITHUB_APP_ID` / `GITHUB_APP_SLUG` / `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` / `GITHUB_APP_PRIVATE_KEY` | GitHub App (sign-in + private-org repo access) — bootstrap via `/dev/github-app/new` (dev-only route) |
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | LiveKit Cloud project |
 | `DEEPGRAM_API_KEY`, `SARVAM_API_KEY` | Voice stack credentials (used by `call-agent/`, not the server itself) |
 | `REPOS_STORAGE_PATH` | Local clone storage — set this; the default gets wiped on reboot |
-
-> **Why OpenRouter for everything, including vision**: Gemini's free tier
-> caps at 20 requests/day per model — a hard wall, not a rate limit that
-> retries can wait out. All text and vision calls route through
-> OpenRouter instead; `GEMINI_API_KEY` is kept only for the embedding
-> model, which isn't subject to the same cap.
 
 **`client/.env.local`**
 
@@ -152,30 +203,39 @@ python3 worker.py dev
 | `BRAIN_API_URL` | Where the voice worker calls the server |
 | `DEEPGRAM_API_KEY` | Default voice stack (STT: nova-3, TTS: aura-2) |
 | `VOICE_STACK` | `deepgram` (default) or `sarvam` — switches STT **and** TTS together |
-| `SARVAM_API_KEY` / `SARVAM_TTS_MODEL` / `SARVAM_TTS_SPEAKER` / `SARVAM_STT_MODEL` | Only used when `VOICE_STACK=sarvam` (Telugu/Tamil/Hindi/English) |
+| `SARVAM_API_KEY` / `SARVAM_TTS_MODEL` / `SARVAM_TTS_SPEAKER` / `SARVAM_STT_MODEL` | Only used when `VOICE_STACK=sarvam` (Telugu/Tamil/Hindi/English). Without a key, multilingual calls run in English |
+
+</details>
 
 ## Testing
 
 ```bash
-cd server && .venv/bin/pytest tests/ -q
-cd call-agent && .venv/bin/pytest tests/ -q
-cd client && npx tsc --noEmit
+cd server && .venv/bin/pytest -q          # the API must be running for the HTTP tests
+cd call-agent && .venv/bin/pytest -q
+cd client && npm run lint && npx tsc --noEmit
 
-# Agent accuracy eval — run before trusting any change to the model,
-# prompts, or tool-selection guidance:
+# Accuracy check: run before trusting a change to the model or the prompts
 cd server && .venv/bin/python evals/agent_eval.py <model> [trials]
 HARD=1 .venv/bin/python evals/agent_eval.py <model> [trials]
 ```
 
-## Trying it without connecting anything real
+The same tests run on GitHub for every push.
 
-The dashboard's **Mock** button (per source, and on the call setup
-screen) indexes small, clearly-labeled `[MOCK]` sample data — modeled on
-a real exam-prep backend — so a brand-new workspace has something to ask
-about immediately. It's indexed through the exact same code path a real
-connection uses, is never mistaken for one (every item is prefixed
-`[MOCK]`, the mock repo is named accordingly), and can be turned off
-per-source at any time.
+## Project layout
+
+```
+client/        Next.js website: sign-in, dashboard, call page, whisper
+server/app/
+  agent/       Plan, search, write, verify
+  tools/       The 19 tools the agent can use, and the evidence format
+  core/        Embedding, keyword search, code graph, parsing, access checks
+  routers/     HTTP API
+  services/    GitHub, Slack, Jira and other connectors, whisper
+  tasks/       Background import of repositories
+server/evals/  Accuracy checks
+call-agent/    Voice worker: hears, speaks, watches the shared screen
+scripts/       Start and stop everything with one command
+```
 
 ## Deployment
 
@@ -189,14 +249,15 @@ per-source at any time.
   **dev-only bootstrap routes** (App/manifest creation) — mounted only
   outside production and never linked from the product UI.
 
-## Scope notes
+## Limits today
 
-- `POST /api/agent/ask(/stream)` is unauthenticated by design (documented
-  demo-scope decision) — `workspace_id` on that route is client-asserted,
-  the same trust boundary as the rest of that endpoint today.
-- The seed `Meridian` corpus (`server/app/seed/`) is a fictional company
-  used only by the eval harness and gated behind `enable_demo_corpus`
-  (off by default) — it never appears in a real workspace.
-- No webhook support for GitHub yet — the repo picker computes the
-  new-vs-already-imported diff live against GitHub's API on every open
-  instead.
+- Whisper works on Photon's own calls and on pasted text. Joining Google Meet, Zoom
+  or Teams needs an account with a meeting-bot provider.
+- Customer accounts and logs are sample data; no CRM is connected yet.
+- `find_usages` and `trace_symbol` work from imports and search, not a full call graph.
+
+## More
+
+- [FEATURES.md](FEATURES.md): each feature and the problem behind it
+- [TODOS.md](TODOS.md): what is done, half done and not started
+- [CLAUDE.md](CLAUDE.md): engineering log, with measurements and failed experiments
