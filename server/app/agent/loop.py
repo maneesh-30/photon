@@ -13,6 +13,7 @@ import structlog
 
 from app.agent.events import EventSink, TurnTracer
 from app.agent.history import format_history_block, normalise_history, resolve_query
+from app.core.llm.openrouter import ModelUnavailable
 from app.agent.llm import ANSWER_SCHEMA, PLAN_SCHEMA, extract_json, generate
 from app.agent.personas import personas_prompt
 from app.agent.prompts import build_compose_prompt, build_plan_prompt
@@ -239,7 +240,6 @@ _ABSTENTION = {
 }
 
 
-def _no_evidence_abstention(tool_trace: list[dict], language: str | None = None) -> str:
 _SEARCH_FAILED = {
     "en-IN": "I couldn't search our sources just now. Please ask me again in a moment.",
     "hi-IN": "मैं अभी जानकारी खोज नहीं पाया। कृपया थोड़ी देर में फिर पूछिए।",
@@ -278,6 +278,7 @@ def _plan_without_a_model(question: str, allowed_tools: set[str] | None) -> list
     return [{"tool": t, "args": {"query": question}} for t in usual if allowed_tools is None or t in allowed_tools]
 
 
+def _no_evidence_abstention(tool_trace: list[dict], language: str | None = None) -> str:
     """Deliberately does NOT name the tools it tried.
 
     It used to ("I checked search_code, search_docs and found nothing"),
@@ -287,10 +288,10 @@ def _plan_without_a_model(question: str, allowed_tools: set[str] | None) -> list
     where they belong. It also used to say "I checked any tools" when no
     tool ran at all, which was simply broken English.
     """
-    return _ABSTENTION.get(language or "en-IN", _ABSTENTION["en-IN"])
     # "Nothing found" is only true if something was actually searched.
     if tool_trace and all("failed" in (t.get("note") or "") for t in tool_trace):
         return _SEARCH_FAILED.get(language or "en-IN", _SEARCH_FAILED["en-IN"])
+    return _ABSTENTION.get(language or "en-IN", _ABSTENTION["en-IN"])
 
 
 async def _plan_round(
@@ -575,20 +576,24 @@ async def answer_question(
                 calls=[{"tool": c["tool"], "args": c["args"]} for c in calls],
             )
         else:
-            calls = await _plan_round(
-                question,
-                context_log,
-                screen_context,
-                round_num,
-                remaining,
-                tracer,
-                language=language,
-                known_repos=known_repos,
-                allowed_tools=allowed_tools,
-                org_name=org_name,
-                agent_name=agent_name,
-                history_block=history_block,
-            )
+            try:
+                calls = await _plan_round(
+                    question,
+                    context_log,
+                    screen_context,
+                    round_num,
+                    remaining,
+                    tracer,
+                    language=language,
+                    known_repos=known_repos,
+                    allowed_tools=allowed_tools,
+                    org_name=org_name,
+                    agent_name=agent_name,
+                    history_block=history_block,
+                )
+            except ModelUnavailable as exc:
+                log.warning("agent.plan_without_model", error=str(exc))
+                calls = _plan_without_a_model(retrieval_query, allowed_tools) if round_num == 0 else []
 
 
         if not calls:
@@ -686,8 +691,14 @@ async def answer_question(
     )
     tracer.emit("compose.start", evidence_count=len(compose_evidence), language=language or "en-IN")
     compose_started = time.monotonic()
-    raw_composed = await generate(compose_prompt, max_output_tokens=700, temperature=0.1, json_schema=ANSWER_SCHEMA)
-    parsed = extract_json(raw_composed)
+    model_down = False
+    try:
+        raw_composed = await generate(compose_prompt, max_output_tokens=700, temperature=0.1, json_schema=ANSWER_SCHEMA)
+        parsed = extract_json(raw_composed)
+    except ModelUnavailable as exc:
+        log.warning("agent.compose_without_model", error=str(exc))
+        model_down = True
+        parsed = _point_at_evidence(compose_evidence, language)
     tracer.emit(
         "compose.done",
         ms=int((time.monotonic() - compose_started) * 1000),
@@ -707,6 +718,8 @@ async def answer_question(
     valid_ids = {e["id"] for e in compose_evidence}
     verify_started = time.monotonic()
     result = verify(composed, valid_ids)
+    if model_down:
+        result["confidence"] = "low"
     result["tool_trace"] = tool_trace
     tracer.emit(
         "verify.done",
