@@ -120,7 +120,7 @@ the log records some as low as 20.
 ## Try it
 
 **Prerequisites**: Docker, Python 3.12 (not 3.13 — `voyageai` has no 3.13
-wheel), Node 18+.
+wheel), Node 20.9+.
 
 ```bash
 # 1. Data stores
@@ -255,6 +255,8 @@ scripts/       Start and stop everything with one command
 - Whisper works on Photon's own calls and on pasted text. Joining Google Meet, Zoom
   or Teams needs an account with a meeting-bot provider.
 - Customer accounts and logs are sample data; no CRM is connected yet.
+- The voice worker is trusted by the call's code alone, so anyone holding a code can add
+  lines to that call's transcript. It needs its own key before public use.
 - `find_usages` and `trace_symbol` work from imports and search, not a full call graph.
 
 ## More
